@@ -46,7 +46,7 @@ use otel_arrow_dfe_scraper::{
     CheckpointStore, DatabaseReceiver, DatabaseReceiverMetrics, LeaseError, SourceBinding,
 };
 use serde::Deserialize;
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 /// Stable SQL Server receiver identifier.
 pub const SQL_SERVER_RECEIVER_URN: &str = "urn:otel:receiver:sql_server";
@@ -84,18 +84,16 @@ pub static SQL_SERVER_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
         }
         let query = config.query().clone();
         let checkpoint = config.checkpoint();
-        let source = SourceBinding::acquire_for_source(
-            CheckpointStore::new(
-                Path::new(&checkpoint.directory),
-                pipeline.pipeline_group_id().as_ref(),
-                pipeline.pipeline_id().as_ref(),
-                receiver_config.name.as_ref(),
-                config.source_id(),
-                config.config_fingerprint().to_owned(),
-            ),
-            config.logical_source_id().clone(),
+        let store = CheckpointStore::from_config(
+            &checkpoint.directory,
+            &pipeline,
+            receiver_config.name.as_ref(),
+            config.source_id(),
+            config.config_fingerprint().to_owned(),
         )
-        .map_err(lease_error)?;
+        .map_err(invalid)?;
+        let source = SourceBinding::acquire_for_source(store, config.logical_source_id().clone())
+            .map_err(lease_error)?;
         let backoff = checkpoint.nack_backoff;
         let failures = checkpoint.max_consecutive_failures;
         let metrics = Some(DatabaseReceiverMetrics::register(&pipeline));
