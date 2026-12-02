@@ -13,8 +13,10 @@ python ci/run.py
 python -m unittest discover -s ci -p 'test_*.py' -v
 ```
 
-Standalone `ci/run.py` is a fixture-only preflight, not receiver qualification.
-This stage has no receiver consumer or integration workflow manifest.
+The component-local `ci/integration-test.json` is discoverable by the existing
+contrib integration workflow. Its command invokes `ci/consume.py` to build and
+run the real receiver tests inside the owned fixture. Standalone `ci/run.py`
+remains a fixture-only preflight, not receiver qualification.
 The helper tests are offline and do not establish live-server compatibility.
 
 ## Image and isolation
@@ -31,10 +33,13 @@ filesystems for data and secrets. Scripts are copied as LF-normalized tar
 members; no host bind mount or fixture image build is needed. The shared pinned
 image cache is intentionally not removed.
 
-The server has a finite `max_connections=64` budget with headroom for
-administrative probes and later fixture consumers. Re-evaluate this bound if
-the test scope expands; do not serialize tests or retry failed cases to hide
-capacity errors. This is not a claim of immediate remote query termination.
+The combined 16 adapter/controller scenarios have at most 17 simultaneous local
+owners and 38 scripted TCP generations. A finite `max_connections=64` budget
+leaves headroom for those owners, administrative probes, and server-side sessions
+that outlive local shutdown. The former 16-connection limit caused observed
+connection exhaustion during parallel native qualification. Re-evaluate this
+bound if the test scope expands; do not serialize tests or retry failed cases to
+hide capacity errors. This is not a claim of immediate remote query termination.
 
 The container generates a fresh CA and server key, two-day certificates with
 DNS SANs `mysql.fixture` and `localhost`, and IP SANs `127.0.0.1` and `::1`.

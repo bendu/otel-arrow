@@ -159,7 +159,7 @@ kafka = [
 ]
 
 # Receivers.
-# MySQL is explicitly opt-in. This feature currently enables dependencies only.
+# MySQL is explicitly opt-in.
 mysql = [
     "dep:otel-arrow-dfe-scraper",
     "dep:mysql_async",

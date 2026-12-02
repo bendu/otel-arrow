@@ -1,0 +1,20 @@
+{
+  "id": "mysql-receiver-live",
+  "name": "MySQL real receiver integration",
+  "runner": "ubuntu-24.04",
+  "platform": "Linux",
+  "timeout_minutes": 60,
+  "required": false,
+  "paths": [
+    "rust/otap-dataflow/crates/contrib-nodes/src/receivers/mysql_receiver/**",
+    "rust/otap-dataflow/configs/mysql-console.yaml",
+    "rust/otap-dataflow/crates/scraper/**",
+    "rust/otap-dataflow/crates/config/**",
+    "rust/otap-dataflow/crates/engine/**",
+    "rust/otap-dataflow/crates/otap/**"
+  ],
+  "command": [
+    "python3",
+    "rust/otap-dataflow/crates/contrib-nodes/src/receivers/mysql_receiver/ci/consume.py"
+  ]
+}

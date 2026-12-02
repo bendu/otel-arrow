@@ -10,6 +10,9 @@ use crate::receivers::mysql_receiver::{
     value::MySqlValueError,
 };
 
+#[path = "controller_live_tests.rs"]
+mod controller;
+
 async fn validate(adapter: &mut MySqlAdapter) -> CompiledQuery {
     let query = adapter.plan().query().clone();
     _ = adapter.begin_operation().unwrap();

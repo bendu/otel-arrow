@@ -461,24 +461,39 @@ Linux/Docker or OS-specific DNS/trust teardown guarantees.
 
 ## Development and qualification
 
-From `rust/otap-dataflow`, run the ordinary receiver suite:
+From the repository root, run the real receiver suite:
 
 ```sh
-cargo test --locked -p otel-arrow-dfe-contrib-nodes --no-default-features --features mysql,otel-arrow-dfe-otap/crypto-ring receivers::mysql_receiver
+python3 rust/otap-dataflow/crates/contrib-nodes/src/receivers/mysql_receiver/ci/consume.py
 ```
 
-This runtime layer includes registration, factory ownership/redaction,
-result, executor, adapter, session and worker tests. Native session, executor
-and adapter tests remain explicitly ignored unless selected with an owned
-real-server fixture lifetime. Controller live conformance and its receiver
-consumer runner are deferred to the next layer; this layer does not claim
-their end-to-end acceptance.
+The runner builds before provisioning, verifies exact selectors, and runs
+26 live cases: session (4), executor (5), adapter/controller (16), and factory
+(1). Registration and two ordinary factory tests run first. Coverage
+includes all cursor modes, exact values, UNION/grouped metadata, row/byte limits,
+ACK/NACK/checkpoint recovery, pressure, cancellation, reconnect and joined
+cleanup. Layer-specific tests are not interchangeable with factory acceptance.
 
-Use `--target-dir <private-target>` for artifact isolation. On Windows,
-`otel-arrow-dfe-otap/crypto-symcrypt` can replace Ring when its native
-prerequisites are installed. Keep the committed lockfile and pinned upstream
-source unchanged. The standalone [TLS fixture](fixtures/tls/README.md)
-and `ci/run.py` provide preflight only, not receiver qualification.
+The runner builds with `--locked` against the pinned upstream source, without
+temporary driver caches, generated Cargo configs or lockfile rewrites.
+
+Use `--target-dir <private-target>` for artifact isolation and
+`--crypto-provider symcrypt` on Windows with its native prerequisites;
+the default provider is `ring`. Build/consumer deadlines default to 1800/600
+seconds and accept positive `--build-timeout`/`--consumer-timeout` overrides.
+
+The shipped CI path needs local Linux-container Docker and the pinned
+[TLS fixture](fixtures/tls/README.md).
+Its discovery job remains advisory
+pending Linux qualification; no host runtime is installed. Standalone
+`ci/run.py` performs fixture preflight only, not receiver qualification.
+
+The runner bounds retained child output (16 MiB for Cargo, 256 KiB per
+listing/consumer), suppresses raw diagnostics and verifies actual passed-test
+identities. Missing metadata, selector drift, timeouts,
+output overflow and failed cleanup are nonzero failures, not successful skips.
+Owned process groups/Windows jobs and fixture resources are cleaned up on
+success, failure and interruption, including surviving child processes.
 
 For manual live selection, build the test executable first, then set
 `MYSQL_FIXTURE_METADATA` only inside the owned fixture lifetime. Consumers
