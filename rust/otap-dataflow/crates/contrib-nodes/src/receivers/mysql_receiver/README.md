@@ -145,14 +145,6 @@ pause the source. Transient availability recovery disposes the old owner,
 reacquires credentials, reconnects and revalidates before resuming committed
 progress. Unconfirmed cleanup is not permission to retry or release the lease.
 
-Known offline/idle server responses and transport failures report availability.
-A stale packet sequence reports availability only during the idempotent
-pre-query session probe, before the query callback runs; sequence failures
-during queries remain protocol errors. Connection-establishment deadlines also
-report availability, but query/metadata deadlines remain deadline errors and
-explicit cancellation stays cancellation. Availability recovery requires
-successful shutdown and joined disposal before replacement.
-
 Restart uses the compatible durable checkpoint; corrupt, unsupported or
 incompatible state fails closed, not a silent reset. A crash after delivery
 but before durable ACK storage can replay rows. At-least-once delivery is
@@ -233,6 +225,13 @@ Shared bounds apply: interval 1ms..24h, 1..10,000 rows per page, positive
 fetch size no greater than the page limit, and at most 256 MiB per batch.
 Connect and query timeouts are 1ms..5min. Shared checkpoint and catch-up
 validation is reused without changing its policies.
+
+For MySQL, `fetch_size_rows` is a cooperative decode-chunk size, as for
+SQL Server, not a packet size, server cursor, or number of rows per network
+round trip. The worker yields after each chunk, including discarded successor
+and drain rows, then checks the original operation deadline and cancellation.
+It still executes one prepared statement with the existing N+1 limit; changing
+the chunk size neither issues extra SELECTs nor changes snapshot semantics.
 
 Configuration deserialization checks only that SQL is nonempty and within
 the shared byte limit. Factory validation also calls
@@ -391,13 +390,6 @@ may differ. Additional result sets and deferred drain errors fail the page.
 Only bounded normalized data leaves the worker; native objects and futures
 remain inside it.
 
-Like SQL Server, MySQL uses `fetch_size_rows` as a cooperative streamed-decode
-chunk size, not a native network fetch size. The worker yields after each
-configured number of decoded rows, including the successor probe and discarded
-suffix rows after a byte-limited page, then rechecks the original cancellation
-and deadline before reading another row. This does not change packet sizes,
-issue extra SELECTs, reset operation budgets or weaken row/byte limits.
-
 Each source has a dedicated current-thread runtime, a join-supervisor thread,
 at most one additional blocking thread, and a capacity-one queue. The blocking
 thread cannot idle-expire before shutdown: an active-thread cap alone does not
@@ -408,6 +400,13 @@ One absolute deadline covers credentials, queued work and native operations.
 Initial metadata preparation also receives the query-phase ceiling after
 connect, without resetting the original deadline. Native SELECT timeouts do
 not bound preparation. Cancellation handles are operation-scoped.
+
+Connection-establishment deadlines, offline mode, native idle disconnects and
+known transport outages recover through the shared bounded retry policy after
+joined disposal. Query/metadata deadlines and explicit authentication,
+configuration, TLS, or resource errors retain their source-local pause policy.
+A stale sequence error is recoverable only at the idempotent pre-query session
+probe, before operator SQL is submitted, not during query decoding.
 
 Errors, cancellation and abandoned waits retire the worker. Cleanup has an
 independent five-second adapter budget; a failed, timed-out or dropped wait
@@ -468,11 +467,13 @@ python3 rust/otap-dataflow/crates/contrib-nodes/src/receivers/mysql_receiver/ci/
 ```
 
 The runner builds before provisioning, verifies exact selectors, and runs
-26 live cases: session (4), executor (5), adapter/controller (16), and factory
+27 live cases: session (4), executor (5), adapter/controller (17), and factory
 (1). Registration and two ordinary factory tests run first. Coverage
 includes all cursor modes, exact values, UNION/grouped metadata, row/byte limits,
 ACK/NACK/checkpoint recovery, pressure, cancellation, reconnect and joined
-cleanup. Layer-specific tests are not interchangeable with factory acceptance.
+cleanup, native idle expiry, connect-timeout recovery, and cancellation gated
+on the actual target prepared-statement execution rather than setup or prepare.
+Layer-specific tests are not interchangeable with factory acceptance.
 
 The runner builds with `--locked` against the pinned upstream source, without
 temporary driver caches, generated Cargo configs or lockfile rewrites.
