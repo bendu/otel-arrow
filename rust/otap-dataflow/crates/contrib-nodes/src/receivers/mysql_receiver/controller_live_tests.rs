@@ -594,8 +594,8 @@ async fn wait_executing(observer: &mut Owned, connection: u32) {
                 .run::<_, MySqlSessionError>(&MySqlOperation::new(GUARD).unwrap(), move |conn| {
                     Box::pin(async move {
                         let mut rows = conn.exec_iter(
-                            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND COMMAND <> 'Sleep'",
-                            (connection,),
+                            "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = ? AND COMMAND = 'Execute' AND INFO LIKE CONCAT(?, '%')",
+                            (connection, SLOW_QUERY),
                         ).await?;
                         let row = rows.next().await?.ok_or(MySqlSessionError::Protocol)?;
                         let (count,): (u64,) = mysql_async::from_row_opt(row)

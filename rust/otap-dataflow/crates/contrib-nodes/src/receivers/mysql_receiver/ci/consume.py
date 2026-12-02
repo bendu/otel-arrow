@@ -36,7 +36,8 @@ EXECUTOR = names("execution::tests::live", *(
         "modes", "union_snapshot", "grouped_snapshot", "byte_boundaries", "permanent_failures")))
 ADAPTER = names("adapter::tests::live", *(
     "mysql_native_adapter_" + suffix for suffix in (
-        "modes", "union_snapshot", "grouped_snapshot", "byte_boundaries", "permanent_failures")))
+        "modes", "union_snapshot", "grouped_snapshot", "byte_boundaries", "permanent_failures",
+        "availability_recovery")))
 CONTROLLER = names("adapter::tests::live::controller", *(
     "mysql_native_controller_" + suffix for suffix in (
         "snapshot", "snapshot_limits", "scalar_restart", "permanent_nack", "byte_progression",

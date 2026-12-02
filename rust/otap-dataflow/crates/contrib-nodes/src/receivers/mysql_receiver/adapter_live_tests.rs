@@ -9,6 +9,7 @@ use crate::receivers::mysql_receiver::{
     session::live_tests::{Metadata, session_id},
     value::MySqlValueError,
 };
+use mysql_async::prelude::Queryable;
 
 #[path = "controller_live_tests.rs"]
 mod controller;
@@ -80,6 +81,106 @@ async fn mysql_native_adapter_modes() {
         assert!(adapter.session.is_none());
     }
     assert!(!directory.path().join("unused-checkpoint").exists());
+}
+
+/// Scenario: A greeting stalls until connect timeout, then a recovered real session later expires under native wait_timeout.
+/// Guarantees: Both availability failures join before retry, reacquire credentials, and execute again without source restart or reset.
+#[tokio::test]
+#[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
+async fn mysql_native_adapter_availability_recovery() {
+    otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+    let metadata = Metadata::load();
+    let directory = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let mut input = configured(&metadata, "snapshot", directory.path());
+    input["connection"]["port"] = json!(listener.local_addr().unwrap().port());
+    let credentials = metadata.credentials();
+    let calls = credentials.calls.clone();
+    let mut adapter = Owned::new(input, credentials);
+    let query = adapter.plan().query().clone();
+    let server = async {
+        let (mut stalled, _) = listener.accept().await.unwrap();
+        crate::receivers::mysql_receiver::worker::tests::closed(&mut stalled).await;
+        drop(stalled);
+        let (mut client, _) = listener.accept().await.unwrap();
+        let config = metadata.config();
+        let mut upstream = tokio::net::TcpStream::connect((config.host(), config.port()))
+            .await
+            .unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    };
+    let client = async {
+        _ = adapter.begin_operation().unwrap();
+        adapter.operation = Some(MySqlOperation::new(Duration::from_secs(1)).unwrap());
+        let error = adapter.validate_query(&query).await.unwrap_err();
+        assert!(MySqlAdapter::is_retryable(&error));
+        assert!(!MySqlAdapter::should_pause_source(&error));
+        assert!(
+            adapter.session.is_none(),
+            "connect deadline owner positively joined"
+        );
+        _ = adapter.begin_operation().unwrap();
+        adapter.reconnect(&query).await.unwrap();
+        let query = validate(&mut adapter).await;
+        assert_eq!(execute(&mut adapter, &query).await.rows.len(), 3);
+        assert_eq!(calls.get(), 2);
+        adapter.shutdown().await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .expect("stalled connection recovers through the real driver");
+
+    let input = configured(&metadata, "snapshot", directory.path());
+    let credentials = metadata.credentials();
+    let calls = credentials.calls.clone();
+    let mut adapter = Owned::new(input.clone(), credentials);
+    let query = validate(&mut adapter).await;
+    let mut observer = Owned::new(input, metadata.credentials());
+    _ = validate(&mut observer).await;
+    let id = adapter
+        .session
+        .as_mut()
+        .unwrap()
+        .run::<_, MySqlSessionError>(
+            &MySqlOperation::new(Duration::from_secs(30)).unwrap(),
+            |conn| {
+                Box::pin(async move {
+                    conn.query_drop("SET SESSION wait_timeout = 1").await?;
+                    Ok(conn.id())
+                })
+            },
+        )
+        .await
+        .unwrap();
+    crate::receivers::mysql_receiver::session::live_tests::wait_for_state(
+        observer.session.as_mut().unwrap(),
+        id,
+        false,
+    )
+    .await;
+    _ = adapter.begin_operation().unwrap();
+    let error = adapter
+        .execute(&query, &Cursor::Snapshot, &|| {})
+        .await
+        .unwrap_err();
+    assert!(MySqlAdapter::is_retryable(&error));
+    assert!(!MySqlAdapter::should_pause_source(&error));
+    assert!(
+        adapter.session.is_none(),
+        "expired idle owner positively joined"
+    );
+    _ = adapter.begin_operation().unwrap();
+    adapter.reconnect(&query).await.unwrap();
+    let query = validate(&mut adapter).await;
+    assert_eq!(execute(&mut adapter, &query).await.rows.len(), 3);
+    assert_ne!(session_id(adapter.session.as_mut().unwrap()).await, id);
+    assert_eq!(calls.get(), 2);
+    observer.shutdown().await.unwrap();
+    adapter.shutdown().await.unwrap();
 }
 
 async fn snapshot_shape(sql: &str, count: usize) {

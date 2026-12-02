@@ -83,7 +83,7 @@ class ConsumerTests(unittest.TestCase):
                     consume.build(options())
 
     # Scenario: The ignored-test listing exactly matches all documented native scopes.
-    # Guarantees: All 26 live cases and two ordinary factory cases are deliberately discovered.
+    # Guarantees: All 27 live cases and two ordinary factory cases are deliberately discovered.
     def test_selector_contract(self):
         def listed(_exe, selector, **kwargs):
             if selector == consume.REGISTRATION:
@@ -97,8 +97,8 @@ class ConsumerTests(unittest.TestCase):
 
         with patch.object(consume, "listing", side_effect=listed):
             consume.verify_selectors("exe")
-        self.assertEqual(sum(len(expected) for _, expected in consume.SCOPES), 26)
-        self.assertEqual(len(consume.ADAPTER + consume.CONTROLLER), 16)
+        self.assertEqual(sum(len(expected) for _, expected in consume.SCOPES), 27)
+        self.assertEqual(len(consume.ADAPTER + consume.CONTROLLER), 17)
         self.assertEqual(len(consume.FACTORY_CHECKS), 2)
 
     # Scenario: Ordinary factory tests are absent or drift while ignored live selectors remain valid.
@@ -157,7 +157,7 @@ class ConsumerTests(unittest.TestCase):
                     consume.listing("exe", "scope")
 
     # Scenario: A combined adapter/controller consumer reports all expected cases as passed.
-    # Guarantees: One normal parallel harness process runs all 16 with scoped fixture metadata.
+    # Guarantees: One normal parallel harness process runs all 17 with scoped fixture metadata.
     def test_parallel_consumer(self):
         selector, expected = consume.SCOPES[2]
         with patch.object(consume, "captured", return_value=successful(expected)) as run:

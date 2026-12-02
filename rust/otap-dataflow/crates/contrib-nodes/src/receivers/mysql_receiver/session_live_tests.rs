@@ -69,7 +69,7 @@ async fn active(observer: &mut MySqlSession, id: u32, sleeping: bool) -> bool {
     })).await.expect("server-side observation")
 }
 
-async fn wait_for_state(observer: &mut MySqlSession, id: u32, present: bool) {
+pub(in super::super) async fn wait_for_state(observer: &mut MySqlSession, id: u32, present: bool) {
     // A real server is observed, not inferred from a sleep or client socket EOF.
     tokio::time::timeout(Duration::from_secs(90), async {
         loop {
