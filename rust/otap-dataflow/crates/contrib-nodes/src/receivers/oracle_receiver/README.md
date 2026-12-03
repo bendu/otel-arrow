@@ -1001,6 +1001,41 @@ Native test output is written to `oracle-receiver-test.log` in the integration
 artifact directory and the job log. Existing CI uploads artifacts on failure;
 successful output remains in the job log.
 
+#### Bounded query-plan investigation
+
+The existing [`ci/integration-test.json`](ci/integration-test.json) entry invokes
+[`ci/run.sh`](ci/run.sh) on Ubuntu 24.04 using the digest-pinned Oracle Free image
+and checksum-pinned Linux x64 Instant Client Basic Lite 23.26.
+After the unchanged smoke and native qualification tests, the entrypoint extends the existing
+disposable synthetic fixture to 10,000 rows, gathers its optimizer statistics,
+and runs [`ci/query-plans.sql`](ci/query-plans.sql) using the container's SQL*Plus.
+The script creates and drops its own `PLAN_TABLE`. It compares the receiver's
+composite keyset ordering and a deliberately non-indexed, sort-heavy ordering,
+each with and without `FETCH FIRST 10 ROWS ONLY`. The latter queries are
+investigation inputs, **not receiver SQL rewrites or new accepted SQL contracts**.
+No bindings or production row-limit behavior change.
+Plan collection uses the fixture owner's table/statistics privileges and the
+pinned image's public `DBMS_STATS`, `DBMS_XPLAN`, and `V$VERSION` access; it does
+not grant access to other schemas' plans or runtime statistics.
+
+The exact queries, fixture count, database banner, and estimated plans are
+printed to `oracle-query-plans.log` in the integration artifact directory and
+the job log. Smoke and native test output remains in `oracle-receiver-test.log`.
+Existing CI uploads the artifact directory on failure; successful output remains
+in the job log.
+The artifact includes the credential-free SQL source explicitly, four case
+labels, and four plan hashes; the entrypoint rejects missing case/plan output.
+Hash values and chosen operators are optimizer-dependent, not fixed assertions.
+
+`EXPLAIN PLAN` does not execute the query: its row estimates and sort/stop-key
+operators are not actual rows, buffer gets, timings, or proof that a client-side
+row cap reduces database work. Actual row-source profiling of partial native
+fetches still requires a separately approved, narrowly scoped diagnostic setup.
+Do not infer observed server savings or generalize to larger data, different
+selectivity, bind values, optimizer versions, or production plans from these
+fixtures. This diagnostic fixture does not establish native cancellation,
+deadline, or cleanup guarantees.
+
 ## Telemetry
 
 The receiver uses shared collection metrics and database-specific diagnostics.
