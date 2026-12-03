@@ -93,3 +93,31 @@ OTAP_ORACLE_RECEIVER_E2E=1 cargo test --locked \
   --nocapture \
   --test-threads=1 \
   2>&1 | tee "$artifact_dir/oracle-receiver-test.log"
+
+# Extend the existing synthetic fixture, never an operator's schema.
+cargo run --locked \
+  -p otel-arrow-dfe-contrib-nodes \
+  --features oracle \
+  --example oracle_load_generator \
+  -- \
+  --rows 10000 \
+  --collision-size 2
+
+# SQL*Plus is already present in the pinned database image. Connect through stdin
+# with echo disabled; credentials never become command arguments or artifacts.
+plan_sql=crates/contrib-nodes/src/receivers/oracle_receiver/ci/query-plans.sql
+tee "$artifact_dir/oracle-query-plans.log" < "$plan_sql"
+{
+  printf 'SET ECHO OFF\nWHENEVER SQLERROR EXIT FAILURE\n'
+  printf 'CONNECT %s/"%s"@//localhost:1521/FREEPDB1\n' "$oracle_username" "$oracle_password"
+  cat "$plan_sql"
+} | docker exec --interactive oracle-receiver-ci sqlplus -s /nolog \
+  | tee -a "$artifact_dir/oracle-query-plans.log"
+
+for case_id in OTAP_KEYSET OTAP_KEYSET_LIMIT OTAP_SORT OTAP_SORT_LIMIT; do
+  grep -Fx "OTAP_CASE_$case_id" "$artifact_dir/oracle-query-plans.log" > /dev/null
+done
+if [[ "$(grep -c '^Plan hash value:' "$artifact_dir/oracle-query-plans.log")" != 4 ]]; then
+  echo "Expected exactly four executed EXPLAIN plans in the artifact." >&2
+  exit 1
+fi
