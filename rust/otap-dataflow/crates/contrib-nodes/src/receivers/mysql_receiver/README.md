@@ -230,8 +230,9 @@ For MySQL, `fetch_size_rows` is a cooperative decode-chunk size, as for
 SQL Server, not a packet size, server cursor, or number of rows per network
 round trip. The worker yields after each chunk, including discarded successor
 and drain rows, then checks the original operation deadline and cancellation.
-It still executes one prepared statement with the existing N+1 limit; changing
-the chunk size neither issues extra SELECTs nor changes snapshot semantics.
+It still executes one prepared statement, with an N+1 limit only for incremental
+queries; changing the chunk size neither issues extra SELECTs nor changes
+snapshot semantics.
 
 Configuration deserialization checks only that SQL is nonempty and within
 the shared byte limit. Factory validation also calls
@@ -469,7 +470,8 @@ python3 rust/otap-dataflow/crates/contrib-nodes/src/receivers/mysql_receiver/ci/
 The runner builds before provisioning, verifies exact selectors, and runs
 27 live cases: session (4), executor (5), adapter/controller (17), and factory
 (1). Registration and two ordinary factory tests run first. Coverage
-includes all cursor modes, exact values, UNION/grouped metadata, row/byte limits,
+includes all cursor modes, exact values, authored snapshot LIMIT/OFFSET,
+UNION/grouped metadata, row/byte limits,
 ACK/NACK/checkpoint recovery, pressure, cancellation, reconnect and joined
 cleanup, native idle expiry, connect-timeout recovery, and cancellation gated
 on the actual target prepared-statement execution rather than setup or prepare.

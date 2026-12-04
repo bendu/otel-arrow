@@ -200,14 +200,19 @@ async fn snapshot_shape(sql: &str, count: usize) {
     adapter.shutdown().await.unwrap();
 }
 
-/// Scenario: Real UNION ALL metadata passes through the adapter and prepared executor.
-/// Guarantees: Both initial execution and cached reuse accept semantic metadata without weakening inherited compatibility checks.
+/// Scenario: Real UNION ALL snapshots, including authored LIMIT/OFFSET, pass through the adapter and prepared executor.
+/// Guarantees: Initial execution and cached reuse accept shared snapshot policy without a generated PageLimit bind.
 #[tokio::test]
 #[ignore = "requires MYSQL_FIXTURE_METADATA within an owned TLS fixture lifetime"]
 async fn mysql_native_adapter_union_snapshot() {
     snapshot_shape(
         "SELECT label, value FROM snapshot_rows UNION ALL SELECT label, value FROM snapshot_rows",
         6,
+    )
+    .await;
+    snapshot_shape(
+        "SELECT label, value FROM snapshot_rows UNION ALL SELECT label, value FROM snapshot_rows LIMIT 1 OFFSET 1",
+        1,
     )
     .await;
 }
