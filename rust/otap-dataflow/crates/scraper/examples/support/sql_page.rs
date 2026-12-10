@@ -10,7 +10,7 @@ use otel_arrow_dfe_pdata::{
 };
 use otel_arrow_dfe_scraper::database::{
     CellValue, ColumnMetadata, Cursor, CursorRow, DatabaseSystem, EncodedPage, OutputConfig,
-    QueryPage, Row, ScalarValue, encode_page,
+    QueryCompletion, QueryPage, Row, ScalarValue, encode_page,
 };
 use prost::Message;
 use serde_json::json;
@@ -97,6 +97,7 @@ impl Fixture {
 
     fn page(&self) -> QueryPage {
         QueryPage {
+            completion: QueryCompletion::Complete,
             columns: (0..self.columns)
                 .map(|column| ColumnMetadata {
                     name: format!("field_{column:02}"),
