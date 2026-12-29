@@ -513,11 +513,7 @@ async fn ack_releases_retained_bytes_before_checkpoint_retry() {
     tokio::pin!(run);
     tokio::time::timeout(Duration::from_secs(30), async {
         let page = receive_before_send_completion(run.as_mut(), &output).await;
-        let payload = page
-            .payload_ref()
-            .encoded_bytes()
-            .expect("encoded page")
-            .clone();
+        let payload = native_page(&page).clone();
         let ack = next_ack(AckMsg::new(page)).expect("ACK route").1;
         let calldata = ack.unwind.route.calldata.clone();
         sender.send(NodeControlMsg::Ack(ack)).expect("ACK");
@@ -550,7 +546,12 @@ async fn ack_releases_retained_bytes_before_checkpoint_retry() {
                         .expect("operational snapshot");
                     assert_eq!(snapshot_counter(operational, "retained.bytes"), 0);
                     assert!(
-                        payload.is_unique(),
+                        SQL_BATCH_TYPES.iter().all(|kind| payload
+                            .get(*kind)
+                            .unwrap()
+                            .columns()
+                            .iter()
+                            .all(|array| Arc::strong_count(array) == 1)),
                         "drop replay and feedback payloads before checkpoint I/O"
                     );
                     assert_eq!(&*fetched.borrow(), &[0], "ACK cannot bypass checkpoint");
@@ -690,11 +691,11 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                 // Startup and first encoding use real worker I/O. Pause only the
                 // timer-only replay phase, then resume before checkpoint/cleanup I/O.
                 let mut pdata = ctx.recv().await.expect("first page");
-                let original = pdata
-                    .payload_ref()
-                    .encoded_bytes()
-                    .expect("OTLP bytes")
-                    .clone();
+                let original_size =
+                    LogsData::decode(crate::database::roundtrip_bytes(&pdata).as_slice())
+                        .expect("OTLP roundtrip")
+                        .encoded_len();
+                let original = native_page(&pdata).clone();
                 let (_, stale_ack) = next_ack(AckMsg::new(pdata.clone())).expect("original ACK");
                 tokio::time::pause();
                 for attempt in 0..3 {
@@ -734,7 +735,7 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                         .expect("feedback processed");
                     assert_eq!(
                         snapshot_counter(snapshot, "retained.bytes"),
-                        original.len() as u64
+                        original_size as u64
                     );
                     assert_eq!(snapshot_counter(snapshot, "stale.feedback"), 2);
                     assert_eq!(
@@ -798,13 +799,7 @@ fn run_retained_replay(shutdown_in_backoff: bool) {
                     }
                     pdata = ctx.recv().await.expect("retained replay");
                     assert!(started.elapsed() >= Duration::from_millis(10 << attempt));
-                    let replay = pdata.payload_ref().encoded_bytes().expect("replay bytes");
-                    assert_eq!(replay.as_ref(), original.as_ref());
-                    assert_eq!(
-                        replay.as_ptr(),
-                        original.as_ptr(),
-                        "reuse the encoded allocation"
-                    );
+                    assert_replay_arrays(&pdata, &original);
                     assert_page_id(&pdata, 1);
                     assert_eq!(&*queries.borrow(), &[0], "replay must not execute SQL");
                 }

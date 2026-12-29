@@ -111,15 +111,12 @@ fn mapped_native_historical_event_time_preserves_body_and_cursor_text() {
                 assert!(has_native_provenance);
                 assert_eq!(encoded.event_time_fallbacks, 1);
                 assert_eq!(encoded.candidate, candidate);
-                let logs = LogsData::decode(
-                    encoded
-                        .pdata
-                        .payload_ref()
-                        .encoded_bytes()
-                        .expect("OTLP bytes")
-                        .as_ref(),
-                )
-                .expect("OTLP logs");
+                use otel_arrow_dfe_pdata::{OtlpProtoBytes, TryFromWithOptions};
+                assert!(encoded.pdata.payload_ref().otap_ref().is_some());
+                let bytes =
+                    OtlpProtoBytes::try_from_with_default(encoded.pdata.payload_ref().clone())
+                        .expect("Arrow to OTLP");
+                let logs = LogsData::decode(bytes.as_bytes()).expect("OTLP logs");
                 let record = &logs.resource_logs[0].scope_logs[0].log_records[0];
                 assert_eq!(record.time_unix_nano, 123);
                 assert_eq!(record.observed_time_unix_nano, 123);

@@ -8462,6 +8462,7 @@ dependencies = [
  "otel-arrow-dfe-telemetry-macros",
  "prost 0.14.6",
  "serde",
+ "serde_cbor",
  "serde_json",
  "sqlparser 0.64.0",
  "tempfile",

@@ -4,7 +4,7 @@
 //! Database-neutral contracts used by query-polling receiver adapters.
 //!
 //! Vendor adapters own native connectivity and normalize returned values into
-//! [`CellValue`]. Shared OTLP encoding preserves these normalized values.
+//! [`CellValue`]. Shared native OTAP encoding preserves these normalized values.
 //! Snapshot, scalar, and composite modes share the durable delivery runtime.
 
 mod admission;
@@ -12,6 +12,8 @@ mod config;
 mod driver;
 mod identity;
 mod otap;
+#[cfg(test)]
+pub(crate) use otap::roundtrip_bytes;
 mod page;
 mod query;
 mod row;

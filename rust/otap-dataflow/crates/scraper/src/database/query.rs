@@ -208,7 +208,7 @@ impl CompiledQuery {
         self.fetch_size_rows
     }
 
-    /// Returns the exact serialized OTLP ceiling for one emitted page.
+    /// Returns the equivalent serialized OTLP ceiling for one native OTAP page.
     #[must_use]
     pub const fn max_batch_bytes(&self) -> u64 {
         self.max_batch_bytes

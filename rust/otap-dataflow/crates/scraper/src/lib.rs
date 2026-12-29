@@ -7,7 +7,7 @@
 //! receiver factory registration, executable startup, and deployment assets do
 //! not. This layer defines validated configuration, values, cursors, pages, and
 //! local async driver contracts, durable filesystem checkpoints, and exclusive
-//! source leases. The polling controller integrates these with OTLP encoding
+//! source leases. The polling controller integrates these with native OTAP encoding
 //! and downstream acknowledgements.
 
 mod checkpoint;

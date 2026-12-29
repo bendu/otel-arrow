@@ -2455,15 +2455,13 @@ impl local::Receiver<OtapPdata> for SafeRecoveryProbe {
 fn assert_row_ids(pdata: &OtapPdata, expected: &[i64]) {
     use otel_arrow_dfe_config::SignalType;
     use otel_arrow_dfe_pdata::proto::opentelemetry::{common::v1::any_value, logs::v1::LogsData};
-    use otel_arrow_dfe_pdata_codec::PdataEncoding;
+    use otel_arrow_dfe_pdata::{OtlpProtoBytes, TryFromWithOptions};
     use prost::Message;
-    let view = pdata
-        .payload_ref()
-        .encoded_view()
-        .expect("expected encoded OTLP log payload");
-    assert_eq!(view.encoding(), &PdataEncoding::OTLP);
-    assert_eq!(view.signal_type(), SignalType::Logs);
-    let logs = LogsData::decode(view.bytes()).unwrap();
+    assert!(pdata.payload_ref().otap_ref().is_some());
+    assert_eq!(pdata.payload_ref().signal_type(), SignalType::Logs);
+    let bytes =
+        OtlpProtoBytes::try_from_with_default(pdata.payload_ref().clone()).expect("Arrow to OTLP");
+    let logs = LogsData::decode(bytes.as_bytes()).unwrap();
     let actual = logs
         .resource_logs
         .iter()

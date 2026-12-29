@@ -183,10 +183,10 @@ pub(crate) struct DatabaseOperationalMetrics {
     /// Database rows sent downstream.
     #[metric(unit = "{row}")]
     pub rows_sent: Counter<u64>,
-    /// Encoded OTLP bytes sent downstream.
+    /// Equivalent serialized OTLP bytes admitted downstream, not Arrow or transport bytes.
     #[metric(unit = "By")]
     pub encoded_bytes_sent: Counter<u64>,
-    /// Encoded payload bytes retained for delivery or replay until a matching ACK.
+    /// Equivalent serialized OTLP size retained until ACK, not Arrow retained memory.
     #[metric(unit = "By")]
     pub retained_bytes: Gauge<u64>,
     /// Records whose source event time cannot fit OTLP's timestamp range.

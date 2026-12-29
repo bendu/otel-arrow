@@ -53,7 +53,7 @@ pub struct PollingConfig {
     pub max_rows_per_poll: usize,
     /// Target number of rows fetched per native driver round trip.
     pub fetch_size_rows: usize,
-    /// Byte ceiling applied separately to normalized rows and serialized OTLP.
+    /// Byte ceiling applied separately to normalized rows and equivalent serialized OTLP.
     pub max_batch_bytes: u64,
     /// Cycle budgets; omitted fields use defaults. Set max_pages to 1 for single-page cycles.
     #[serde(default)]

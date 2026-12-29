@@ -538,7 +538,7 @@ fn snapshot_session(store: &CheckpointStore, nack_first: bool, ack_count: usize)
             let mut original = None;
             if nack_first {
                 let pdata = ctx.recv().await.expect("initial snapshot");
-                original = pdata.payload_ref().encoded_bytes().cloned();
+                original = Some(native_page(&pdata).clone());
                 assert_eq!(
                     feedback_store
                         .read()
@@ -557,9 +557,7 @@ fn snapshot_session(store: &CheckpointStore, nack_first: bool, ack_count: usize)
                 if page == 0
                     && let Some(original) = original.as_ref()
                 {
-                    let bytes = pdata.payload_ref().encoded_bytes().expect("OTLP replay");
-                    assert_eq!(bytes.as_ref(), original.as_ref());
-                    assert_eq!(bytes.as_ptr(), original.as_ptr(), "reuse snapshot encoding");
+                    assert_replay_arrays(&pdata, original);
                 }
                 let (_, ack) = next_ack(AckMsg::new(pdata)).expect("ACK route");
                 ctx.send_control_msg(NodeControlMsg::Ack(ack))

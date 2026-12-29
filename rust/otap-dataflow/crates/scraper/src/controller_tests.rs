@@ -3,6 +3,33 @@
 
 use super::*;
 
+const SQL_BATCH_TYPES: [otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType;
+    3] = [
+    otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType::Logs,
+    otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType::ResourceAttrs,
+    otel_arrow_dfe_pdata::proto::opentelemetry::arrow::v1::ArrowPayloadType::LogAttrs,
+];
+
+fn native_page(pdata: &OtapPdata) -> &otel_arrow_dfe_pdata::OtapArrowRecords {
+    assert!(pdata.payload_ref().encoded_bytes().is_none());
+    pdata.payload_ref().otap_ref().expect("native Arrow page")
+}
+
+fn assert_replay_arrays(pdata: &OtapPdata, original: &otel_arrow_dfe_pdata::OtapArrowRecords) {
+    let replay = native_page(pdata);
+    assert_eq!(replay, original);
+    for kind in SQL_BATCH_TYPES {
+        let replay = replay.get(kind).expect("replay batch");
+        let original = original.get(kind).expect("original batch");
+        for (replay, original) in replay.columns().iter().zip(original.columns()) {
+            assert!(
+                Arc::ptr_eq(replay, original),
+                "reuse native Arrow allocations"
+            );
+        }
+    }
+}
+
 impl ReceiverState {
     fn send_test_page(&mut self, candidate: Cursor) {
         if let Some(retained) = &self.retained {
@@ -116,7 +143,6 @@ use otel_arrow_dfe_otap::testing::{next_ack, next_nack};
 use otel_arrow_dfe_pdata::otlp::OtlpProtoBytes;
 use otel_arrow_dfe_pdata::proto::opentelemetry::common::v1::any_value;
 use otel_arrow_dfe_pdata::proto::opentelemetry::logs::v1::LogsData;
-use otel_arrow_dfe_pdata_codec::PdataEncoding;
 use otel_arrow_dfe_telemetry::common_attributes::OutcomeAttributes;
 use otel_arrow_dfe_telemetry::metrics::MetricValue;
 use otel_arrow_dfe_telemetry::reporter::MetricsReporter;
@@ -835,14 +861,8 @@ fn matching_acks_reuse_encoder_and_commit_pages_through_the_receiver_loop() {
                     .recv()
                     .await
                     .expect("receiver should emit the next page");
-                let payload = pdata.payload_ref();
-                assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
-                assert_eq!(
-                    payload.signal_type(),
-                    otel_arrow_dfe_config::SignalType::Logs
-                );
-                let bytes = payload.encoded_bytes().expect("OTLP bytes");
-                let logs = LogsData::decode(bytes.as_ref()).expect("valid OTLP logs");
+                let bytes = crate::database::roundtrip_bytes(&pdata);
+                let logs = LogsData::decode(bytes.as_slice()).expect("valid OTLP logs");
                 let resource = logs.resource_logs[0].resource.as_ref().expect("resource");
                 let source_id = resource
                     .attributes
@@ -3791,7 +3811,7 @@ async fn pressure_during_empty_query_releases_encoder_scratch() {
             4096,
         )
         .expect("warm encoder");
-    assert!(encoder.retained_record_bytes() > 0);
+    assert!(encoder.retained_scratch_bytes() > 0);
     let (sender, receiver) = Channel::new(1);
     sender
         .send(pressure(1, MemoryPressureLevel::Hard))
@@ -3837,7 +3857,7 @@ async fn pressure_during_empty_query_releases_encoder_scratch() {
         interval,
         now,
     ));
-    assert_eq!(encoder.retained_record_bytes(), 0);
+    assert_eq!(encoder.retained_scratch_bytes(), 0);
     drop(sender);
 }
 
@@ -3994,14 +4014,8 @@ async fn stored_checkpoint(
 }
 
 fn assert_page_id(pdata: &OtapPdata, expected: u64) {
-    let payload = pdata.payload_ref();
-    assert_eq!(payload.encoding(), Some(&PdataEncoding::OTLP));
-    assert_eq!(
-        payload.signal_type(),
-        otel_arrow_dfe_config::SignalType::Logs
-    );
-    let bytes = payload.encoded_bytes().expect("OTLP bytes");
-    let logs = LogsData::decode(bytes.as_ref()).expect("valid OTLP logs");
+    let bytes = crate::database::roundtrip_bytes(pdata);
+    let logs = LogsData::decode(bytes.as_slice()).expect("valid OTLP logs");
     let records: Vec<_> = logs
         .resource_logs
         .iter()

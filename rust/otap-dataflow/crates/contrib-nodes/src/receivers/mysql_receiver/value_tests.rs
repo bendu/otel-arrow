@@ -1083,12 +1083,11 @@ fn assert_shared_temporal(metadata: &Column, raw: Value, nanos: u64, fallback: b
     .expect("nonempty page");
     assert_eq!(encoded.candidate, cursor);
     assert_eq!(encoded.event_time_fallbacks, usize::from(fallback));
-    let payload = encoded
-        .pdata
-        .payload_ref()
-        .encoded_bytes()
-        .expect("OTLP bytes");
-    let logs = LogsData::decode(payload.as_ref()).expect("OTLP logs");
+    use otel_arrow_dfe_pdata::{OtlpProtoBytes, TryFromWithOptions};
+    assert!(encoded.pdata.payload_ref().otap_ref().is_some());
+    let payload = OtlpProtoBytes::try_from_with_default(encoded.pdata.payload_ref().clone())
+        .expect("Arrow to OTLP");
+    let logs = LogsData::decode(payload.as_bytes()).expect("OTLP logs");
     assert_eq!(
         logs.resource_logs[0].scope_logs[0].log_records[0].time_unix_nano,
         nanos

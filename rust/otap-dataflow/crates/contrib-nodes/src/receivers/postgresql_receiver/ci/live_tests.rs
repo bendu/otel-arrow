@@ -280,8 +280,11 @@ fn live_factory_replay_and_restart() {
     use std::sync::Arc;
 
     fn bodies(data: &OtapPdata) -> Vec<Vec<(String, any_value::Value)>> {
-        let logs = LogsData::decode(data.payload_ref().encoded_bytes().expect("OTLP").as_ref())
-            .expect("valid logs");
+        use otel_arrow_dfe_pdata::{OtlpProtoBytes, TryFromWithOptions};
+        assert!(data.payload_ref().otap_ref().is_some());
+        let bytes = OtlpProtoBytes::try_from_with_default(data.payload_ref().clone())
+            .expect("Arrow to OTLP");
+        let logs = LogsData::decode(bytes.as_bytes()).expect("valid logs");
         logs.resource_logs
             .into_iter()
             .flat_map(|resource| resource.scope_logs)

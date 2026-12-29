@@ -49,7 +49,7 @@ metrics:
       - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.encoded.bytes.sent
-  brief: Encoded OTLP bytes sent downstream.
+  brief: Equivalent serialized OTLP bytes admitted downstream, not Arrow or transport bytes.
   instrument: counter
   unit: By
   stability: development
@@ -145,7 +145,7 @@ metrics:
       - otap.node.custom
       metric_set: receiver.database
 - name: receiver.database.retained.bytes
-  brief: Encoded payload bytes retained for delivery or replay until a matching ACK.
+  brief: Equivalent serialized OTLP size retained until ACK, not Arrow retained memory.
   instrument: gauge
   unit: By
   stability: development

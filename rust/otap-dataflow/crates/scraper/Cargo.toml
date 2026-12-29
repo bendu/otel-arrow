@@ -30,6 +30,7 @@ chrono.workspace = true
 humantime-serde.workspace = true
 prost.workspace = true
 serde.workspace = true
+serde_cbor.workspace = true
 serde_json.workspace = true
 sqlparser = { workspace = true, features = ["visitor"] }
 thiserror.workspace = true

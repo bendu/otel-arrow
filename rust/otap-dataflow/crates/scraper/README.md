@@ -22,14 +22,14 @@ plans, cursor and row types, and the interface that database-specific adapters
 implement. `CheckpointStore` and `SourceLease` provide concrete persistence
 and checkpoint-identity ownership. `SourceBinding` acquires the store's lease
 and ties the receiver's identity to that store. The polling component
-`DatabaseReceiver` integrates this binding with OTLP mapping and downstream feedback.
+`DatabaseReceiver` integrates this binding with native OTAP mapping and downstream feedback.
 A concrete vendor receiver supplies the adapter and registers the node.
 
 | Component | Responsibility |
 | --- | --- |
 | Database contracts | Configuration validation, query plans, adapter interfaces, row/cursor/page types, and size-accounting helpers |
 | Checkpointing | Atomic file storage with platform-dependent durability and exclusive ownership of a checkpoint identity |
-| Polling | Scheduling, OTLP mapping, backpressure, ACK/NACK handling, checkpoint integration, lifecycle, and telemetry |
+| Polling | Scheduling, native OTAP mapping, backpressure, ACK/NACK handling, checkpoint integration, lifecycle, and telemetry |
 | Vendor receiver | Native driver, connection/authentication settings, result discovery, type conversion, and node registration |
 
 The goal is to share polling, delivery, checkpointing, and resource-management
@@ -168,7 +168,7 @@ use `CompiledQuery::compile`, which validates all four configuration inputs.
 | `timeout` | duration string | **required** | Must be greater than zero, with no shared upper bound. Adapters may impose native limits and document call versus whole-operation scope; not a whole-poll deadline. |
 | `max_rows_per_poll` | integer | **required** | Between `1` and `10000`. Hard row ceiling the adapter must enforce while building its returned page. |
 | `fetch_size_rows` | integer rows | **required** | Between `1` and `10000`, and no larger than `max_rows_per_poll`. Target rows per native fetch, not bytes. |
-| `max_batch_bytes` | integer bytes | **required** | Between `1` and `268435456` (256 MiB). Applied separately to accounted normalized-row storage and the exact serialized OTLP payload; not a combined memory ceiling. |
+| `max_batch_bytes` | integer bytes | **required** | Between `1` and `268435456` (256 MiB). Applied separately to accounted normalized-row storage and equivalent serialized OTLP size; not Arrow memory/IPC size or a combined memory ceiling. |
 | `catch_up` | object | Default budgets below | Optional budget overrides for normal bounded paging. Omitted fields use defaults; null and unknown fields are rejected. |
 | `catch_up.max_pages` | integer | `32` | Between `1` and `1024`, inclusive. Maximum page fetches per cycle, including empty probes. Set to `1` for single-page cycles. |
 | `catch_up.max_duration` | duration string | `10s` | Between `1ms` and `5min`, inclusive. Elapsed cycle budget for admitting the next fetch; not a whole-poll hard deadline. |
@@ -688,43 +688,51 @@ Current `CellValue` variants are:
 | `Decimal` | Preserve exact decimal text rather than rounding through floating point. |
 | `Float64` | Intended for finite floating-point values; the enum itself does not reject NaN or infinity. |
 | `String`, `Bytes` | Owned UTF-8 text and binary bytes. |
-| `Timestamp`, `TimestampTz`, `Interval` | Adapter-normalized text that preserves source precision and temporal meaning. |
+| `Timestamp`, `TimestampTz`, `NativeTimestampBeforeEpoch`, `Interval` | Adapter-normalized text that preserves source precision and temporal meaning, including Oracle BC values. |
 
 The RFC's additional `Date`, `Json`, and `Uuid` variants are not implemented.
-The OTLP mapper consumes owned values, preserving bytes as OTLP
-`BytesValue` and decimal precision as text rather than coercing it to floating
-point.
+The mapper consumes `QueryPage` rows and builds native `OtapArrowRecords` inside
+normal `OtapPdata`, without intermediate protobuf message trees or OTLP bytes.
+Each SQL row remains one log with an ordered structured KeyValueList body,
+using pdata's native CBOR-map representation. Binary values remain bytes,
+NULL remains empty, and precision-sensitive values remain text, including
+unsigned integers above `i64::MAX`. This is not an arbitrary SQL table schema.
 
 `Row::normalized_size` includes structural storage and retained value
-capacities, not the entire process working set. OTLP records, serialized output,
+capacities, not the entire process working set. Native Arrow arrays, body scratch,
 metadata, and native fetch buffers may coexist. The adapter's normalized-row
-budget and the encoder's serialized-payload budget both use `max_batch_bytes`;
+budget and the encoder's equivalent serialized-OTLP budget both use `max_batch_bytes`;
 there is no additional receiver setting. Each representation is checked
 separately, so their combined footprint can exceed this value. Byte accounting
 does not provide an RSS ceiling. Separately, the controller gates new fetches
 on the engine's local memory-pressure admission state, as described below;
 it does not implement full global `MemoryAdmission` accounting.
 
-The polling controller keeps one OTLP encoder per receiver. It caches validated
-column metadata, the event-time column index, and constant resource/scope
-metadata and wire sizes. Each page's full metadata is compared with the cached
+The polling controller keeps one single-owner encoder per receiver and runs it
+in the existing blocking worker, not on the async runtime thread. It caches validated
+column metadata, the event-time column index, and constant identity and OTLP
+wire sizes. Each page's full metadata is compared with the cached
 schema; changed names, order, types, or nullability trigger revalidation before
 encoding, including for empty result sets. The cache stores only the current schema, not query results or a
 history of schemas.
 
-The encoder moves owned cell strings and bytes into protobuf values, then hands
-the serialized OTLP buffer to downstream ownership. It clears all row payloads
-after every call, including failures, and reuses only the empty record vector
-up to a 4 MiB capacity bound. This retention bound is not a page or process
-memory limit. Protobuf still requires owned per-record keys and metadata; this
-is not zero-copy encoding. The exact serialized-byte ceiling and the cursor of
-the last emitted row are unchanged.
+The encoder uses page-local shared pdata builders and transfers their finished
+arrays downstream. Only one reusable row-body scratch buffer survives calls;
+its used bytes are zeroed between rows and pages. Errors, enforced Hard pressure,
+and capacity above 4 MiB discard it. This is not zero-copy encoding or a page/process
+memory limit. Admission computes the same serialized OTLP length, including
+nested varint prefixes, without constructing that representation. Snapshot
+full-or-error behavior, keyset prefix selection, timestamps, identity, and the
+last-emitted-row cursor remain unchanged. Current configured pages (at most
+10,000 rows and 256 MiB) fit OTAP's log IDs and binary offsets; unchecked oversized
+callers get explicit native-capacity errors rather than truncated IDs or offset panics.
 
 The controller retains one pristine encoded payload and its candidate cursor
 until a matching ACK is received. Initial delivery and retryable-NACK
-replays share the immutable byte allocation; they do not retain normalized rows
-or run another encoding pass. The `retained.bytes` gauge accounts for these
-serialized bytes (at most `max_batch_bytes` per source), not context overhead,
+replays share the immutable Arrow allocations; they do not retain normalized rows
+or run another encoding pass. The `retained.bytes` gauge and `EncodedPage.encoded_bytes`
+retain their admission meaning: equivalent serialized OTLP size (at most
+`max_batch_bytes` per source), not actual Arrow memory, IPC or transport bytes, context overhead,
 encoder scratch, downstream copies, or a process RSS ceiling. Enforced Hard
 pressure gates new fetches and releases encoder scratch, but retained-page retries
 continue on their existing backoff so an ACK can release that memory. A matching
@@ -752,32 +760,21 @@ cargo test -p otel-arrow-dfe-scraper profile_large_owned_page_memory -- --ignore
 ```
 
 It constructs 10,000 owned rows with a 24 KiB string each, under a 256 MiB
-`max_batch_bytes` limit, and reports normalized-row and serialized-payload sizes.
+`max_batch_bytes` limit, and reports normalized-row and equivalent serialized-OTLP sizes.
 The phase markers allow an external process-memory sampler to capture the
 baseline, completed input, and retained output. Measure the test process, not
 Cargo or a concurrently running test suite.
 
 Peak resident memory is a measured property, not the sum of the reported
-logical byte counters: row storage, protobuf metadata, the output buffer,
+logical byte counters: row storage, Arrow builders and arrays, body scratch,
 allocator overhead, and the runtime can coexist. This synthetic profile does
 not include an Oracle client, native fetch/prefetch buffers, transport
 compression, gRPC/TLS buffers, or other pipeline nodes. Deployment sizing must
 include those separately; the profile is not a container-memory guarantee.
 
-One encoder-only Windows x64 debug measurement (Rust 1.98.1, three fresh
-processes, OS peak working set sampled every 10 ms) produced:
-
-| Quantity | Result |
-| --- | --- |
-| Rows and string size | 10,000 rows, 24 KiB per row |
-| Accounted normalized-row storage | 234.91 MiB |
-| Serialized OTLP payload | 236.07 MiB |
-| Peak process working set | 482.43-482.44 MiB |
-
-Both logical representations fit the 256 MiB setting, while peak resident
-memory was much larger. The measured peak includes the test process and
-encoding allocations, not native database or downstream buffers. It is a
-workload-specific sizing example, not a portable peak-memory bound.
+Previous protobuf-path memory measurements do not characterize this native
+Arrow path. Measure the current branch and deployment workload before sizing;
+no production throughput or peak-memory improvement is guaranteed here.
 
 `CellValue`, `ScalarValue`, and `CompositeCursor` debug output redact their values; nested
 cursor rows/pages therefore do not reveal the cursor through their debug
@@ -785,7 +782,7 @@ representation. `CompiledQuery` also redacts SQL and its initial cursor.
 Timestamp and tie-breaker configuration debug output redacts `initial`,
 including when nested inside `WatermarkConfig`; the actual configured values
 remain available for query binding.
-`EncodedPage` also redacts its serialized payload and cursor in direct, pretty,
+`EncodedPage` also redacts its native payload and cursor in direct, pretty,
 and nested `Debug` output; only counts and sizes remain visible. The payload
 itself still contains the original customer data for delivery. Formatting
 extracted raw payloads directly bypasses this wrapper's protection.
@@ -814,7 +811,7 @@ Acquire source ownership and load committed position
 | --- | --- |
 | Downstream backpressure | Stop admitting more work rather than accumulating unbounded pages. |
 | Matching ACK | Advance progress only after checkpoint installation succeeds, subject to the filesystem guarantees below. |
-| Matching retryable NACK | Retain encoded bytes and the candidate; replay with a fresh attempt ID and capped exponential backoff starting at `nack_backoff`. |
+| Matching retryable NACK | Retain Arrow arrays and the candidate; replay with a fresh attempt ID and capped exponential backoff starting at `nack_backoff`. |
 | Matching permanent NACK | Apply `on_permanent_nack`: pause by default or retry with capped backoff; keep the receiver alive, checkpoint unchanged, and lease held. |
 | Stale, malformed, or duplicate ACK/NACK | Discard and count as `stale_feedback`; stale permanent NACKs cannot pause collection or schedule replay. |
 | Crash after destination acceptance but before checkpoint commit | Allow replay; do not claim exactly-once delivery. |
@@ -927,7 +924,7 @@ both budgets permit it. When a cycle ends, the normal `interval` starts then.
 There is no separate opt-in or legacy scheduling mode; unresolved feedback still
 blocks another fetch.
 
-A retryable NACK ends the burst and replays retained bytes with capped exponential
+A retryable NACK ends the burst and replays retained Arrow arrays with capped exponential
 backoff starting at `nack_backoff`, without advancing the
 committed cursor, unless already recovering from a permanent rejection. A
 permanent NACK ends the burst and follows the configured pause/retry policy above.
@@ -1183,7 +1180,7 @@ cancellation/join; abandoned results cannot emit output or count again.
 Startup readiness, reconnect/revalidation, scheduled waits, memory-pressure
 skips, retry backoff, downstream channel waits, ACK/NACK, and checkpoints are
 outside collection processing. Executing a new query retry starts a collection
-attempt; replaying retained encoded bytes does not execute SQL or add another
+attempt; replaying retained Arrow arrays does not execute SQL or add another
 collection attempt. A later delivery or checkpoint failure cannot change an
 already successful collection.
 
@@ -1211,8 +1208,8 @@ The following operational instruments retain their names in the
 | --- | --- |
 | `query.failures` | Failed query executions, including operation setup; a narrower diagnostic than collection failure. |
 | `reconnects` | Reconnect operations started after transient errors; not successful reconnections or scheduled retries. |
-| `batches.sent`, `rows.sent`, `encoded.bytes.sent` | Admitted pages, records, and encoded bytes. |
-| `retained.bytes` | Encoded bytes held for delivery or retryable-NACK replay, released on matching ACK before checkpoint I/O; bounded by `max_batch_bytes` per source. |
+| `batches.sent`, `rows.sent`, `encoded.bytes.sent` | Admitted pages, records, and equivalent serialized OTLP bytes, not Arrow memory or transport bytes. |
+| `retained.bytes` | Equivalent serialized OTLP size held for delivery or replay, released on matching ACK before checkpoint I/O; bounded by `max_batch_bytes` per source, not a native-memory measurement. |
 | `event.time.fallbacks` | Records whose event time is outside the OTLP timestamp range or equals its reserved zero value. |
 | `replays`, `stale.feedback` | Scheduled NACK replays (not completed attempts) and rejected stale feedback. |
 | `checkpoint.cleanup.failures` | Stale-revision cleanup failures, independent of successful durable writes. |
