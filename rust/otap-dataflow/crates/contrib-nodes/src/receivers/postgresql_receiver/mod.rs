@@ -10,6 +10,8 @@ mod tests;
 
 mod adapter;
 mod config;
+#[cfg(feature = "postgresql-leased")]
+mod leased;
 mod query;
 mod value;
 mod worker;
@@ -109,6 +111,39 @@ fn create(
     let validated = config::PostgreSqlReceiverConfig::parse(&node_config.config)
         .and_then(config::PostgreSqlReceiverConfig::validate)
         .map_err(config_error)?;
+    #[cfg(feature = "postgresql-leased")]
+    if let Some(config) = &validated.config.leased {
+        let source_id = validated.config.source_id.clone();
+        let authority = leased::Leased::new(
+            config,
+            source_id.clone(),
+            validated.fingerprint.clone(),
+            &validated.logical_source_id,
+        )
+        .map_err(|error| ConfigError::InvalidUserConfig {
+            error: error.to_string(),
+        })?;
+        let query = validated.common.clone();
+        let backoff = validated.config.checkpoint.nack_backoff;
+        let failures = validated.config.checkpoint.max_consecutive_failures;
+        let adapter = adapter::PostgreSqlAdapter::new(validated, credentials)
+            .map_err(|error| config_error(error.into()))?;
+        let receiver = DatabaseReceiver::new_distributed(
+            adapter,
+            query,
+            (source_id, Box::new(authority)),
+            backoff,
+            failures,
+            LocalReceiverAdmissionState::from_process_state(&pipeline.memory_pressure_state()),
+            Some(DatabaseReceiverMetrics::register(&pipeline)),
+        );
+        return Ok(ReceiverWrapper::local(
+            receiver,
+            node,
+            node_config,
+            receiver_config,
+        ));
+    }
     let store = CheckpointStore::new(
         Path::new(&validated.config.checkpoint.directory),
         pipeline.pipeline_group_id().as_ref(),

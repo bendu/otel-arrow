@@ -10,12 +10,14 @@
 //! source leases. The polling controller integrates these with OTLP encoding
 //! and downstream acknowledgements.
 
+mod authority;
 mod checkpoint;
 mod controller;
 pub mod database;
 mod partition;
 mod telemetry;
 
+pub use authority::{AuthorityError, Ownership, SourceAuthority};
 pub use checkpoint::{CheckpointError, CheckpointState, CheckpointStore, WriteOutcome};
 pub use controller::{DatabaseReceiver, SourceBinding};
 pub use partition::{LeaseError, SourceLease};

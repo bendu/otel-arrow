@@ -7813,6 +7813,8 @@ dependencies = [
  "hyper-util",
  "insta",
  "itoa",
+ "k8s-openapi",
+ "kube",
  "linkme",
  "mysql_async",
  "mysql_common",

@@ -28,6 +28,30 @@ events:
         sources:
         - crates/scraper/src/checkpoint.rs
         availability: []
+- name: database_receiver.authority_lost
+  brief: A distributed database receiver stopped because it could no longer confirm its ownership.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
 - name: database_receiver.cancellation_failed
   brief: Emitted by OTAP Dataflow as `database_receiver.cancellation_failed`.
   stability: development
@@ -352,6 +376,50 @@ events:
         sources:
         - crates/scraper/src/controller.rs
         availability: []
+- name: database_receiver.release_failed
+  brief: The distributed database receiver could not release its ownership after stopping.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.release_timed_out
+  brief: The distributed database receiver reached its cleanup deadline while releasing ownership.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
 - name: database_receiver.source_paused
   brief: Emitted by OTAP Dataflow as `database_receiver.source_paused`.
   stability: development
@@ -375,6 +443,28 @@ events:
         - otel-arrow-dfe-scraper
         severity_levels:
         - warn
+        sources:
+        - crates/scraper/src/controller.rs
+        availability: []
+- name: database_receiver.standby
+  brief: The distributed database receiver is waiting for authority before performing source I/O.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel-arrow-dfe-scraper
+        severity_levels:
+        - info
         sources:
         - crates/scraper/src/controller.rs
         availability: []

@@ -301,6 +301,7 @@ async fn pre_drain_feedback_completes_shared_send_accounting() {
         let mut deferred = None;
         let stopping = StopState::default();
         let admission = poll_admission();
+        let cutoff = Cell::new(None);
         let send = send_or_stop(
             page(),
             &mut controls,
@@ -311,6 +312,7 @@ async fn pre_drain_feedback_completes_shared_send_accounting() {
             &mut deferred,
             7,
             &admission,
+            &cutoff,
         );
         tokio::pin!(send);
         std::future::poll_fn(|cx| {
@@ -403,6 +405,7 @@ async fn pre_drain_feedback_does_not_hide_unresolved_or_failed_send() {
         let mut deferred = None;
         let stopping = StopState::default();
         let admission = poll_admission();
+        let cutoff = Cell::new(None);
         let pdata = OtapPdata::new_todo_context(
             OtlpProtoBytes::ExportLogsRequest(Vec::new().into()).into(),
         );
@@ -416,6 +419,7 @@ async fn pre_drain_feedback_does_not_hide_unresolved_or_failed_send() {
             &mut deferred,
             7,
             &admission,
+            &cutoff,
         );
         tokio::pin!(send);
         std::future::poll_fn(|cx| {

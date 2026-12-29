@@ -1,0 +1,68 @@
+version: otel_dataflow/v1
+engine:
+  http_admin:
+    bind_address: "0.0.0.0:8080"
+policies:
+  resources:
+    core_allocation:
+      type: core_count
+      count: 1
+groups:
+  default:
+    pipelines:
+      main:
+        extensions:
+          reader:
+            type: urn:otel:extension:flat_file_user_pass_auth
+            config:
+              username_file: /credentials/username
+              password_secret_file: /credentials/password
+              password_secret_file_refresh: 1m
+        nodes:
+          pg:
+            type: urn:otel:receiver:postgresql
+            capabilities:
+              basic_auth_provider: reader
+            config:
+              source_id: leased-demo
+              leased:
+                namespace: otel-leased-poc
+                lease_name: leased-demo
+                plaintext_coordination_dsn_env: PROGRESS_DSN
+              connection:
+                host: pg
+                database: fixture
+                tls:
+                  enabled: false
+              query:
+                statement: >
+                  SELECT event_ts, event_id, actor FROM public.events
+                  WHERE event_ts > :last_timestamp
+                  OR (event_ts = :last_timestamp AND event_id > :last_tie_breaker)
+                  ORDER BY event_ts ASC, event_id ASC
+                max_rows_per_poll: 4
+                fetch_size_rows: 4
+                max_batch_bytes: 64 KiB
+                catch_up:
+                  max_pages: 128
+                  max_duration: 30s
+              watermark:
+                mode: composite
+                timestamp:
+                  column: event_ts
+                  initial: "2025-12-31T23:59:59Z"
+                  timezone: UTC
+                tie_breaker:
+                  column: event_id
+                  initial: 0
+              checkpoint:
+                directory: /tmp/unused-leased-checkpoint
+          sink:
+            type: exporter:otlp_http
+            config:
+              http: {}
+              endpoint: http://sink:4318
+              client_pool_size: 1
+        connections:
+          - from: pg
+            to: sink

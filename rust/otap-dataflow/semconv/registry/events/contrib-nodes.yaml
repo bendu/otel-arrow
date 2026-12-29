@@ -3394,6 +3394,29 @@ events:
         - crates/contrib-nodes/src/processors/resource_validator_processor/mod.rs
         availability:
         - feature = "resource-validator"
+- name: postgresql.lease_acquire_failed
+  brief: The PostgreSQL receiver could not confirm candidate election or acquire database ownership and will retry.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: error
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.postgresql
+        severity_levels:
+        - warn
+        sources:
+        - crates/contrib-nodes/src/receivers/postgresql_receiver/leased.rs
+        availability:
+        - feature = "postgresql" && feature = "postgresql-leased"
 - name: sql_server.certificate_verification_disabled
   brief: Emitted by OTAP Dataflow as `sql_server.certificate_verification_disabled`.
   stability: development

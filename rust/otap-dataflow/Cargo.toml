@@ -386,6 +386,7 @@ postgresql = [
     "otel-arrow-dfe-contrib-nodes/postgresql",
     "flat-file-user-pass-auth",
 ]
+postgresql-leased = ["postgresql", "otel-arrow-dfe-contrib-nodes/postgresql-leased"]
 etw = ["otel-arrow-dfe-contrib-nodes/etw"]
 oracle = [
     "otel-arrow-dfe-contrib-nodes/oracle",

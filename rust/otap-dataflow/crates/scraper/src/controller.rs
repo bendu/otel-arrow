@@ -11,6 +11,7 @@
 //! backoff; a permanent NACK pauses this source by default or
 //! uses explicitly configured, capped retry without skipping rows.
 
+use crate::authority::{AuthorityError, Ownership, SourceAuthority};
 use crate::checkpoint::{CheckpointState, CheckpointStore};
 use crate::database::{
     CatchUpConfig, ColumnMetadata, CompiledQuery, Cursor, DriverAdapter, DriverCancellation,
@@ -32,6 +33,7 @@ use otel_arrow_dfe_telemetry::metrics::MetricSetSnapshot;
 use otel_arrow_dfe_telemetry::{otel_debug, otel_info, otel_warn};
 use std::cell::Cell;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -163,15 +165,6 @@ struct HeldOwnership<L> {
     cleanup_joined: Cell<bool>,
 }
 
-impl HeldOwnership<SourceLease> {
-    fn generation(&self) -> u64 {
-        self.lease
-            .as_ref()
-            .expect("ownership retained until drop")
-            .generation()
-    }
-}
-
 impl<L> Drop for HeldOwnership<L> {
     fn drop(&mut self) {
         if self.abandoned.get() || !self.cleanup_joined.get() {
@@ -249,11 +242,16 @@ impl SourceBinding {
 pub struct DatabaseReceiver<A> {
     adapter: A,
     query: CompiledQuery,
-    source: SourceBinding,
+    source: Progress,
     nack_backoff: Duration,
     max_consecutive_failures: u32,
     admission: LocalReceiverAdmissionState,
     metrics: Option<DatabaseReceiverMetrics>,
+}
+
+enum Progress {
+    Local(SourceBinding),
+    Distributed(String, Box<dyn SourceAuthority>),
 }
 
 impl<A> DatabaseReceiver<A>
@@ -280,13 +278,79 @@ where
         Self {
             adapter,
             query,
-            source,
+            source: Progress::Local(source),
             nack_backoff,
             max_consecutive_failures,
             admission,
             metrics,
         }
     }
+
+    /// Creates a receiver that waits for distributed ownership before starting source I/O.
+    #[must_use]
+    pub fn new_distributed(
+        adapter: A,
+        query: CompiledQuery,
+        source: (String, Box<dyn SourceAuthority>),
+        nack_backoff: Duration,
+        max_consecutive_failures: u32,
+        admission: LocalReceiverAdmissionState,
+        metrics: Option<DatabaseReceiverMetrics>,
+    ) -> Self {
+        Self {
+            adapter,
+            query,
+            source: Progress::Distributed(source.0, source.1),
+            nack_backoff,
+            max_consecutive_failures,
+            admission,
+            metrics,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("distributed source authority lost: {0}")]
+struct AuthorityLost(#[source] AuthorityError);
+
+#[derive(Debug, thiserror::Error)]
+#[error("distributed source ownership reached its local cutoff")]
+struct AuthorityExpired;
+
+fn check_cutoff(cutoff: &Cell<Option<Instant>>) -> Result<(), AuthorityExpired> {
+    if cutoff
+        .get()
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        return Err(AuthorityExpired);
+    }
+    Ok(())
+}
+
+async fn maintain_authority(
+    authority: &dyn SourceAuthority,
+    generation: NonZeroU64,
+    cutoff: &Cell<Option<Instant>>,
+) -> AuthorityLost {
+    while let Some(deadline) = cutoff.get() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        // Leave most of the confirmation window for requests and scheduling stalls.
+        let delay = deadline.saturating_duration_since(Instant::now()) / 4;
+        tokio::time::sleep(delay).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        match tokio::time::timeout_at(deadline.into(), authority.renew(generation)).await {
+            Ok(Ok(next)) if Instant::now() < deadline && Instant::now() < next => {
+                cutoff.set(Some(next));
+            }
+            Ok(Err(error)) => return AuthorityLost(error),
+            _ => break,
+        }
+    }
+    AuthorityLost(Box::new(AuthorityExpired))
 }
 
 /// Encoded delivery and scheduling state share the candidate's lifetime.
@@ -607,15 +671,17 @@ where
             admission,
             mut metrics,
         } = *self;
-        let SourceBinding {
-            checkpoint, lease, ..
-        } = source;
-        let source_id = checkpoint.source_id().to_owned();
         let lease = HeldOwnership {
-            lease: Some(lease),
+            lease: Some(source),
             abandoned: Cell::new(false),
             cleanup_joined: Cell::new(false),
         };
+        let source = lease.lease.as_ref().expect("source held until cleanup");
+        let source_id = match source {
+            Progress::Local(binding) => binding.checkpoint.source_id(),
+            Progress::Distributed(id, _) => id,
+        }
+        .to_owned();
         let admission = PollAdmission {
             state: admission,
             cycle_interrupted: Cell::new(false),
@@ -623,27 +689,63 @@ where
         };
         let stopping = StopState::default();
         let mut worker = None;
+        let mut epoch = None;
+        let cutoff = Cell::new(None);
         // All normal and error exits confirm both workers stopped before releasing
         // ownership, including spawn/read failures. Drop quarantines the lease.
         let result = async {
-
-        worker = Some(ScraperWorker::new().map_err(|error| {
-            receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
-        })?);
-        let worker = worker.as_ref().expect("worker just created");
-        // Fail closed on unreadable durable state before any row is fetched.
-        let loaded = match await_database_operation_or_stop(
-            read_checkpoint(worker, &checkpoint, &effect_handler),
-            NonInterruptible,
-            &mut ctrl_msg_recv,
-            &mut metrics,
-            &lease.abandoned,
-            &admission,
-            &stopping,
-        ).await? {
-            OperationOutcome::Completed(result) => result?,
-            OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
+        let (generation, loaded, authority) = match source {
+            Progress::Local(binding) => {
+                worker = Some(ScraperWorker::new().map_err(|error| {
+                    receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+                })?);
+                let loaded = match await_database_operation_or_stop(
+                    read_checkpoint(worker.as_ref().expect("worker just created"), &binding.checkpoint, &effect_handler),
+                    NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
+                ).await? {
+                    OperationOutcome::Completed(result) => result?,
+                    OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
+                };
+                (binding.lease.generation(), loaded, None)
+            }
+            Progress::Distributed(_, authority) => {
+                otel_info!("database_receiver.standby", source_id = source_id.as_str());
+                let acquire = authority.acquire();
+                tokio::pin!(acquire);
+                let Ownership { generation, cutoff: deadline, checkpoint } = loop {
+                    tokio::select! {
+                        biased;
+                        control = ctrl_msg_recv.recv() => {
+                            let Some(control) = handle_common_control(
+                                control.map_err(Error::ChannelRecvError)?, &mut metrics, &admission,
+                            ) else { continue };
+                            count_discarded_feedback(&control, &mut metrics);
+                            if let Some(stop) = stop_request(&control) {
+                                let stop = stopping.record(stop, Instant::now());
+                                return Ok(stopped_state(stop, &mut metrics));
+                            }
+                        }
+                        result = &mut acquire => break result.map_err(|error| {
+                            receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
+                        })?,
+                    }
+                };
+                epoch = Some(generation);
+                cutoff.set(Some(deadline));
+                (generation.get(), checkpoint, Some((authority.as_ref(), generation)))
+            }
         };
+        if worker.is_none() {
+            worker = Some(ScraperWorker::new().map_err(|error| {
+                receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+            })?);
+        }
+        let worker = worker.as_ref().expect("scraper worker initialized");
+        let ensure_authority = || check_cutoff(&cutoff).map_err(|error| {
+            receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+        });
+        let run = async {
+        ensure_authority()?;
         // Poll timers and cycle budgets share Tokio's monotonic clock. Native
         // worker and stop deadlines keep their existing host-clock semantics.
         let mut state = ReceiverState::new(
@@ -668,7 +770,7 @@ where
             source_id = source_id.as_str(),
             db_system = adapter.system().as_str(),
             checkpoint_revision = state.revision,
-            ownership_generation = lease.generation()
+            ownership_generation = generation
         );
 
         let mut database_retry = DatabaseRetry::default();
@@ -683,6 +785,7 @@ where
             &lease.abandoned,
             &admission,
             &stopping,
+            &cutoff,
         )
         .await?
         {
@@ -701,6 +804,7 @@ where
         let mut deferred_feedback = None;
 
         'receiver: loop {
+            ensure_authority()?;
             if let Some(stop) = stopping.request.get()
                 && !matches!(
                     (&stop, &deferred_feedback),
@@ -735,7 +839,7 @@ where
                     ) else { continue };
                     match control {
                         NodeControlMsg::Ack(ack) => {
-                            let Some(batch_id) = batch_id_from_call_data(&ack.unwind.route.calldata, lease.generation())
+                            let Some(batch_id) = batch_id_from_call_data(&ack.unwind.route.calldata, generation)
                             else {
                                 count_stale_feedback(&mut metrics);
                                 continue;
@@ -751,9 +855,22 @@ where
                                 metrics.record_feedback(Outcome::Success);
                                 metrics.operational.retained_bytes.set(0);
                             }
-                            let committed = commit_checkpoint(
+                            ensure_authority()?;
+                            let committed = match source {
+                            Progress::Distributed(_, authority) => {
+                                let write = authority.commit(
+                                    epoch.expect("distributed epoch acquired"), state.revision, &candidate,
+                                ).await;
+                                if let Some(metrics) = metrics.as_mut() {
+                                    metrics.record_checkpoint(if write.is_ok() { Outcome::Success } else { Outcome::Failure });
+                                }
+                                CommitOutcome::Committed(write.map_err(|error| {
+                                    receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
+                                })?)
+                            }
+                            Progress::Local(binding) => commit_checkpoint(
                                 worker,
-                                &checkpoint,
+                                &binding.checkpoint,
                                 state.revision,
                                 &candidate,
                                 max_consecutive_failures,
@@ -768,7 +885,8 @@ where
                                 &stopping,
                                 &admission,
                             )
-                            .await?;
+                            .await?,
+                            };
                             let committed = match committed {
                                 CommitOutcome::Committed(committed) => committed,
                                 CommitOutcome::Stopped(stop) => {
@@ -800,7 +918,7 @@ where
                         }
                         NodeControlMsg::Nack(nack) => {
                             let Some(batch_id) =
-                                batch_id_from_call_data(&nack.unwind.route.calldata, lease.generation())
+                                batch_id_from_call_data(&nack.unwind.route.calldata, generation)
                             else {
                                 count_stale_feedback(&mut metrics);
                                 continue;
@@ -896,6 +1014,7 @@ where
                 }
 
                 () = poll_due(state.next_poll, can_poll), if can_poll => {
+                    ensure_authority()?;
                     let now = tokio::time::Instant::now().into_std();
                     if state.cycle.is_none() {
                         admission.cycle_interrupted.set(false);
@@ -917,6 +1036,7 @@ where
                             {
                                 return Ok(stopped_state(stop, &mut metrics));
                             }
+                            ensure_authority()?;
                             let collection = metrics.as_mut().map(DatabaseReceiverMetrics::begin_collection);
                             let on_failure = || {
                                 if let Some(collection) = &collection {
@@ -970,7 +1090,7 @@ where
                                     match prepare_database(
                                         &mut adapter, &query, &mut database_retry, &source_id,
                                         &mut ctrl_msg_recv, &effect_handler, &mut metrics,
-                                        &lease.abandoned, &admission, &stopping,
+                                        &lease.abandoned, &admission, &stopping, &cutoff,
                                     ).await? {
                                         OperationOutcome::Completed(_) => {}
                                         OperationOutcome::Stopped(stop) => {
@@ -1064,6 +1184,7 @@ where
                         state.retain(encoded, nack_backoff);
                     }
 
+                    ensure_authority()?;
                     let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
                     // The pristine context never receives a subscription. Cloning
                     // pdata shares its immutable Bytes allocation, not row/encoding work.
@@ -1075,7 +1196,7 @@ where
                     let batch_id = state.next_batch_id;
                     let mut call_data = CallData::new();
                     call_data.push(Context8u8::from(batch_id));
-                    call_data.push(Context8u8::from(lease.generation()));
+                    call_data.push(Context8u8::from(generation));
                     effect_handler.subscribe_to(Interests::ACKS_OR_NACKS, call_data, &mut pdata);
                     match send_or_stop(
                         pdata,
@@ -1085,8 +1206,9 @@ where
                         &mut metrics,
                         &stopping,
                         &mut deferred_feedback,
-                        lease.generation(),
+                        generation,
                         &admission,
+                        &cutoff,
                     )
                     .await?
                     {
@@ -1113,6 +1235,18 @@ where
                     );
                 }
             }
+        }
+        };
+        match authority {
+            Some((authority, generation)) => tokio::select! {
+                biased;
+                error = maintain_authority(authority, generation, &cutoff) => {
+                    otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
+                    Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, error))
+                }
+                result = run => result,
+            },
+            None => run.await,
         }
         }.await;
         if let Some(metrics) = metrics.as_mut() {
@@ -1161,6 +1295,20 @@ where
                     ReceiverErrorKind::Shutdown,
                     WorkerStopDeadline,
                 ));
+            }
+            if let (Progress::Distributed(_, authority), Some(generation)) = (source, epoch) {
+                match tokio::time::timeout_at(
+                    cleanup_deadline.into(),
+                    authority.release(generation),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        otel_warn!("database_receiver.release_failed", error = %error)
+                    }
+                    Err(error) => otel_warn!("database_receiver.release_timed_out", error = %error),
+                }
             }
             // Notification can itself wait on the runtime control channel. Complete
             // cleanup first so a blocked notification cannot consume its reservation.
@@ -1314,7 +1462,12 @@ async fn prepare_database<A: DriverAdapter>(
     abandoned: &Cell<bool>,
     admission: &PollAdmission,
     stopping: &StopState,
+    cutoff: &Cell<Option<Instant>>,
 ) -> Result<OperationOutcome<Vec<ColumnMetadata>>, Error> {
+    let ensure_authority = || {
+        check_cutoff(cutoff)
+            .map_err(|error| receiver_error(effects, ReceiverErrorKind::Other, error))
+    };
     loop {
         if let Some(stop) = wait_database_retry(
             retry.retry_at.unwrap_or_else(Instant::now),
@@ -1327,6 +1480,7 @@ async fn prepare_database<A: DriverAdapter>(
         {
             return Ok(OperationOutcome::Stopped(stop));
         }
+        ensure_authority()?;
         if retry.retry_at.is_some() {
             let result = match adapter.begin_operation() {
                 Ok(cancellation) => {
@@ -1363,6 +1517,7 @@ async fn prepare_database<A: DriverAdapter>(
                 return Ok(OperationOutcome::Stopped(stop));
             }
         }
+        ensure_authority()?;
         let result = match adapter.begin_operation() {
             Ok(cancellation) => match await_database_operation_or_stop(
                 adapter.validate_query(query),
@@ -1744,7 +1899,13 @@ async fn send_or_stop(
     deferred_feedback: &mut Option<NodeControlMsg<OtapPdata>>,
     generation: u64,
     admission: &PollAdmission,
+    cutoff: &Cell<Option<Instant>>,
 ) -> Result<SendOutcome, Error> {
+    let ensure_authority = || {
+        check_cutoff(cutoff)
+            .map_err(|error| receiver_error(effect_handler, ReceiverErrorKind::Other, error))
+    };
+    ensure_authority()?;
     let pdata = match effect_handler.try_send_message(pdata) {
         Ok(()) => return Ok(SendOutcome::Sent),
         Err(TypedError::ChannelSendError(SendError::Full(pdata))) => {
@@ -1755,6 +1916,14 @@ async fn send_or_stop(
     };
     // Backpressure: block on the downstream send while remaining drainable.
     let send = effect_handler.send_message(pdata);
+    tokio::pin!(send);
+    let send = std::future::poll_fn(|cx| match ensure_authority() {
+        Ok(()) => send
+            .as_mut()
+            .poll(cx)
+            .map(|result| result.map_err(Error::from)),
+        Err(error) => std::task::Poll::Ready(Err(error)),
+    });
     tokio::pin!(send);
 
     loop {
@@ -1788,7 +1957,7 @@ async fn send_or_stop(
                                     std::task::Poll::Ready(send.as_mut().poll(cx))
                                 }).await
                         {
-                            result.map_err(Error::from)?;
+                            result?;
                             return Ok(SendOutcome::Sent);
                         }
                     }
@@ -1817,7 +1986,7 @@ async fn send_or_stop(
                 }
             }
             result = &mut send => {
-                result.map_err(Error::from)?;
+                result?;
                 return Ok(SendOutcome::Sent);
             }
         }

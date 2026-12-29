@@ -1,0 +1,185 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: collector
+---
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata:
+  name: leased-demo
+spec: {}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: collector
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["leased-demo"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: collector
+subjects:
+  - kind: ServiceAccount
+    name: collector
+    namespace: otel-leased-poc
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: collector
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pg
+spec:
+  selector:
+    app: pg
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pg
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pg
+  template:
+    metadata:
+      labels:
+        app: pg
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:15.19
+          envFrom:
+            - secretRef:
+                name: pg-bootstrap
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+          volumeMounts:
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/postgresql/data
+      volumes:
+        - name: init
+          configMap:
+            name: pg-init
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sink
+spec:
+  selector:
+    app: sink
+  ports:
+    - port: 4318
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sink
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sink
+  template:
+    metadata:
+      labels:
+        app: sink
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: sink
+          image: docker.io/library/python:3.13-alpine
+          command: ["python", "/app/sink.py"]
+          ports:
+            - containerPort: 4318
+          readinessProbe:
+            tcpSocket:
+              port: 4318
+          volumeMounts:
+            - name: code
+              mountPath: /app
+              readOnly: true
+      volumes:
+        - name: code
+          configMap:
+            name: sink
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: collector
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: collector
+  template:
+    metadata:
+      labels:
+        app: collector
+    spec:
+      serviceAccountName: collector
+      shareProcessNamespace: true
+      containers:
+        - name: collector
+          image: leased-postgresql:poc
+          imagePullPolicy: Never
+          args: ["--config", "/config/collector.yaml"]
+          resources:
+            limits:
+              cpu: "1"
+          env:
+            - name: PROGRESS_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: pg-progress
+                  key: dsn
+          readinessProbe:
+            httpGet:
+              path: /api/v1/readyz
+              port: 8080
+          livenessProbe:
+            httpGet:
+              path: /api/v1/livez
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 12
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: reader
+              mountPath: /credentials
+              readOnly: true
+        - name: signal
+          image: docker.io/library/busybox:1.37
+          securityContext:
+            runAsUser: 65532
+          command: ["sleep", "infinity"]
+      volumes:
+        - name: config
+          configMap:
+            name: collector
+        - name: reader
+          secret:
+            secretName: pg-reader

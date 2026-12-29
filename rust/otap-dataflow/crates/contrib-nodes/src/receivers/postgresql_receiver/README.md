@@ -65,6 +65,10 @@ Remove-Item -Recurse -Force .otap-state\postgresql -ErrorAction SilentlyContinue
 
 ## Configuration
 
+For the opt-in, two-replica Kubernetes failover prototype, see the
+[leased receiver demo](fixtures/leased/README.md). Unleased configurations
+continue to use the local checkpoint directory.
+
 For startup-only Azure Key Vault credentials, see the
 [AKV Basic Auth provider](../../../../contrib-extensions/src/azure_key_vault_user_pass_auth/README.md)
 and [complete AKV pipeline](../../../../../configs/postgresql-akv-console.yaml).

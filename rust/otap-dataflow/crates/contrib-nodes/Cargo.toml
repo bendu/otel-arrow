@@ -48,6 +48,8 @@ mysql_common = { workspace = true, optional = true }
 oracle = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 tokio-postgres-rustls = { workspace = true, optional = true }
+kube = { workspace = true, optional = true }
+k8s-openapi = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
 sqlparser = { workspace = true, optional = true }
@@ -189,6 +191,7 @@ postgresql = [
     "dep:humantime-serde",
     "serde_json/raw_value",
 ]
+postgresql-leased = ["postgresql", "dep:kube", "dep:k8s-openapi", "dep:uuid"]
 # Oracle requires separately provisioned native client libraries and is explicitly opt-in.
 oracle = [
     "dep:otel-arrow-dfe-scraper",

@@ -886,6 +886,142 @@ fn matching_acks_reuse_encoder_and_commit_pages_through_the_receiver_loop() {
 
 struct StartupFailureProbe<A: DriverAdapter>(DatabaseReceiver<A>);
 
+type CommitAttempt = (NonZeroU64, u64, Cursor);
+
+struct TestAuthority {
+    committed: Rc<RefCell<Vec<CommitAttempt>>>,
+    shutdown_joined: Rc<Cell<bool>>,
+    released: Rc<Cell<bool>>,
+}
+
+#[async_trait(?Send)]
+impl SourceAuthority for TestAuthority {
+    async fn acquire(&self) -> Result<Ownership, AuthorityError> {
+        Ok(Ownership {
+            generation: NonZeroU64::new(7).unwrap(),
+            cutoff: Instant::now() + Duration::from_secs(60),
+            checkpoint: Some(CheckpointState {
+                revision: 3,
+                cursor: Cursor::composite("2026-01-01 00:00:00".into(), 40),
+            }),
+        })
+    }
+
+    async fn renew(&self, _: NonZeroU64) -> Result<Instant, AuthorityError> {
+        Ok(Instant::now() + Duration::from_secs(60))
+    }
+
+    async fn commit(
+        &self,
+        generation: NonZeroU64,
+        revision: u64,
+        cursor: &Cursor,
+    ) -> Result<CheckpointState, AuthorityError> {
+        self.committed
+            .borrow_mut()
+            .push((generation, revision, cursor.clone()));
+        Ok(CheckpointState {
+            revision: revision + 1,
+            cursor: cursor.clone(),
+        })
+    }
+
+    async fn release(&self, generation: NonZeroU64) -> Result<(), AuthorityError> {
+        assert_eq!(generation.get(), 7);
+        assert!(self.shutdown_joined.get());
+        self.released.set(true);
+        Ok(())
+    }
+}
+
+/// Scenario: A distributed owner starts from the acquired checkpoint and receives stale and current ACKs.
+/// Guarantees: Only the matching generation commits at the loaded revision, and cleanup precedes release.
+#[test]
+fn distributed_feedback_commits_only_the_acquired_generation() {
+    let directory = tempfile::tempdir_in(".").expect("checkpoint test directory");
+    let checkpoint = CheckpointConfig {
+        directory: directory.path().to_string_lossy().into_owned(),
+        on_nack: OnNack::Rewind,
+        on_permanent_nack: OnPermanentNack::Pause,
+        nack_backoff: Duration::from_millis(10),
+        max_consecutive_failures: 3,
+    };
+    let store = CheckpointStore::new(
+        directory.path(),
+        "group",
+        "pipeline",
+        "fake",
+        "fake-source",
+        "fingerprint".into(),
+    );
+    // This unrelated guard is used only by FakeAdapter's cleanup probe; the
+    // distributed receiver owns no filesystem checkpoint binding.
+    let _probe_guard = SourceLease::acquire(store.lease_key()).unwrap();
+    let committed = Rc::new(RefCell::new(Vec::new()));
+    let shutdown_joined = Rc::new(Cell::new(false));
+    let released = Rc::new(Cell::new(false));
+    let receiver = DatabaseReceiver::new_distributed(
+        FakeAdapter {
+            shutdown_joined: Rc::clone(&shutdown_joined),
+            lease_key: store.lease_key().to_path_buf(),
+        },
+        fake_query(&checkpoint),
+        (
+            "leased-fake".into(),
+            Box::new(TestAuthority {
+                committed: Rc::clone(&committed),
+                shutdown_joined,
+                released: Rc::clone(&released),
+            }),
+        ),
+        checkpoint.nack_backoff,
+        checkpoint.max_consecutive_failures,
+        normal_admission(),
+        None,
+    );
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let wrapper = ReceiverWrapper::local(
+        receiver,
+        test_node(runtime.config().name.clone()),
+        Arc::new(NodeUserConfig::new_receiver_config(
+            "urn:otel:receiver:database_test",
+        )),
+        runtime.config(),
+    );
+    runtime
+        .set_receiver(wrapper)
+        .run_test(|_| async {})
+        .run_validation_concurrent(|mut ctx| async move {
+            let pdata = ctx
+                .recv()
+                .await
+                .expect("receiver starts from the acquired cursor");
+            let (_, ack) = next_ack(AckMsg::new(pdata)).expect("ACK subscription frame");
+            let mut stale = CallData::new();
+            stale.push(Context8u8::from(1_u64));
+            stale.push(Context8u8::from(6_u64));
+            ctx.send_control_msg(feedback_message(true, stale))
+                .await
+                .unwrap();
+            ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                .await
+                .unwrap();
+            ctx.send_control_msg(NodeControlMsg::Shutdown {
+                deadline: Instant::now() + Duration::from_secs(3),
+                reason: "matched ACK committed".into(),
+            })
+            .await
+            .unwrap();
+        });
+    let commits = committed.borrow();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].0.get(), 7);
+    assert_eq!(commits[0].1, 3);
+    assert_eq!(commits[0].2.as_composite().unwrap().tie_breaker, 41);
+    assert!(released.get());
+    assert!(store.read().unwrap().is_none());
+}
+
 fn snapshot_counter(snapshot: &MetricSetSnapshot, name: &str) -> u64 {
     let index = snapshot
         .descriptor()
@@ -1126,6 +1262,7 @@ impl local::Receiver<OtapPdata> for DeferredFeedbackProbe {
             &mut deferred,
             7,
             &self.admission,
+            &Cell::new(None),
         )
         .await?;
         assert!(matches!(outcome, SendOutcome::Sent));
@@ -4347,6 +4484,7 @@ impl local::Receiver<OtapPdata> for BlockedSendProbe {
             &mut None,
             1,
             &self.admission,
+            &Cell::new(None),
         )
         .await?;
         assert!(matches!(outcome, SendOutcome::Sent));
