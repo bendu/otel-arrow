@@ -254,6 +254,11 @@ enum Progress {
     Distributed(String, Box<dyn SourceAuthority>),
 }
 
+enum EpochExit {
+    Stopped(TerminalState),
+    Exhausted { revision: u64 },
+}
+
 impl<A> DatabaseReceiver<A>
 where
     A: DriverAdapter,
@@ -693,562 +698,652 @@ where
         let cutoff = Cell::new(None);
         // All normal and error exits confirm both workers stopped before releasing
         // ownership, including spawn/read failures. Drop quarantines the lease.
-        let result = async {
-        let (generation, loaded, authority) = match source {
-            Progress::Local(binding) => {
-                worker = Some(ScraperWorker::new().map_err(|error| {
-                    receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
-                })?);
-                let loaded = match await_database_operation_or_stop(
-                    read_checkpoint(worker.as_ref().expect("worker just created"), &binding.checkpoint, &effect_handler),
-                    NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
-                ).await? {
-                    OperationOutcome::Completed(result) => result?,
-                    OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
-                };
-                (binding.lease.generation(), loaded, None)
-            }
-            Progress::Distributed(_, authority) => {
-                otel_info!("database_receiver.standby", source_id = source_id.as_str());
-                let acquire = authority.acquire();
-                tokio::pin!(acquire);
-                let Ownership { generation, cutoff: deadline, checkpoint } = loop {
-                    tokio::select! {
-                        biased;
-                        control = ctrl_msg_recv.recv() => {
-                            let Some(control) = handle_common_control(
-                                control.map_err(Error::ChannelRecvError)?, &mut metrics, &admission,
-                            ) else { continue };
-                            count_discarded_feedback(&control, &mut metrics);
-                            if let Some(stop) = stop_request(&control) {
-                                let stop = stopping.record(stop, Instant::now());
-                                return Ok(stopped_state(stop, &mut metrics));
-                            }
-                        }
-                        result = &mut acquire => break result.map_err(|error| {
-                            receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
-                        })?,
-                    }
-                };
-                epoch = Some(generation);
-                cutoff.set(Some(deadline));
-                (generation.get(), checkpoint, Some((authority.as_ref(), generation)))
-            }
-        };
-        if worker.is_none() {
-            worker = Some(ScraperWorker::new().map_err(|error| {
-                receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
-            })?);
-        }
-        let worker = worker.as_ref().expect("scraper worker initialized");
-        let ensure_authority = || check_cutoff(&cutoff).map_err(|error| {
-            receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
-        });
-        let run = async {
-        ensure_authority()?;
-        // Poll timers and cycle budgets share Tokio's monotonic clock. Native
-        // worker and stop deadlines keep their existing host-clock semantics.
-        let mut state = ReceiverState::new(
-            loaded.unwrap_or_else(|| CheckpointState {
-                revision: 0,
-                cursor: query.watermark().initial(),
-            }),
-            tokio::time::Instant::now().into_std(),
-            query.catch_up(),
-        );
-        query.watermark().validate_cursor(&state.committed).map_err(|error| {
-            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
-        })?;
-        if let Some(metrics) = metrics.as_mut() {
-            metrics.record_lifecycle(DatabaseLifecycle::Start);
-        }
-        let _telemetry_timer = effect_handler
-            .start_periodic_telemetry(Duration::from_secs(1))
-            .await?;
-        otel_info!(
-            "database_receiver.start",
-            source_id = source_id.as_str(),
-            db_system = adapter.system().as_str(),
-            checkpoint_revision = state.revision,
-            ownership_generation = generation
-        );
-
-        let mut database_retry = DatabaseRetry::default();
-        let columns = match prepare_database(
-            &mut adapter,
-            &query,
-            &mut database_retry,
-            &source_id,
-            &mut ctrl_msg_recv,
-            &effect_handler,
-            &mut metrics,
-            &lease.abandoned,
-            &admission,
-            &stopping,
-            &cutoff,
-        )
-        .await?
-        {
-            OperationOutcome::Completed(columns) => columns,
-            OperationOutcome::Stopped(stop) => {
-                return Ok(stopped_state(stop, &mut metrics));
-            }
-        };
-        let mut encoder = OtlpPageEncoder::new(
-            adapter.system(), source_id.clone(), query.output().clone(), columns,
-        ).map_err(|error| {
-            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
-        })?;
-
-        let mut consecutive_checkpoint_failures = 0_u32;
-        let mut deferred_feedback = None;
-
-        'receiver: loop {
-            ensure_authority()?;
-            if let Some(stop) = stopping.request.get()
-                && !matches!(
-                    (&stop, &deferred_feedback),
-                    (StopRequest::Drain(_), Some(NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_)))
-                )
-            {
-                return Ok(stopped_state(stop, &mut metrics));
-            }
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.operational.rejection_paused.set(u64::from(state.rejection_paused()));
-                metrics.operational.retained_bytes.set(state.retained.as_ref().map_or(
-                    0, |page| page.encoded.encoded_bytes as u64,
-                ));
-            }
-            // I/O helpers may have consumed pressure updates, including on an
-            // empty query. Reconcile pressure whenever encoder ownership is local.
-            let pressure_paused = pause_for_pressure(
-                &admission, &mut state, &mut encoder, query.interval(), tokio::time::Instant::now().into_std(),
-            );
-            let can_poll = state.can_fetch_or_replay(pressure_paused);
-            tokio::select! {
-                biased;
-
-                control = async {
-                    match deferred_feedback.take() {
-                        Some(control) => Ok(control),
-                        None => ctrl_msg_recv.recv().await,
-                    }
-                } => {
-                    let Some(control) = handle_common_control(
-                        control.map_err(Error::ChannelRecvError)?, &mut metrics, &admission,
-                    ) else { continue };
-                    match control {
-                        NodeControlMsg::Ack(ack) => {
-                            let Some(batch_id) = batch_id_from_call_data(&ack.unwind.route.calldata, generation)
-                            else {
-                                count_stale_feedback(&mut metrics);
-                                continue;
-                            };
-                            let Some(candidate) = state.ack_candidate(batch_id) else {
-                                // Late or duplicate feedback cannot advance state.
-                                count_stale_feedback(&mut metrics);
-                                continue;
-                            };
-                            // Feedback itself can own the same encoded allocation.
-                            drop(ack);
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.record_feedback(Outcome::Success);
-                                metrics.operational.retained_bytes.set(0);
-                            }
-                            ensure_authority()?;
-                            let committed = match source {
-                            Progress::Distributed(_, authority) => {
-                                let write = authority.commit(
-                                    epoch.expect("distributed epoch acquired"), state.revision, &candidate,
-                                ).await;
-                                if let Some(metrics) = metrics.as_mut() {
-                                    metrics.record_checkpoint(if write.is_ok() { Outcome::Success } else { Outcome::Failure });
-                                }
-                                CommitOutcome::Committed(write.map_err(|error| {
-                                    receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
-                                })?)
-                            }
-                            Progress::Local(binding) => commit_checkpoint(
-                                worker,
+        let execute = async {
+            let mut telemetry_timer = None;
+            loop {
+                let (generation, loaded, authority) = match source {
+                    Progress::Local(binding) => {
+                        worker = Some(ScraperWorker::new().map_err(|error| {
+                            receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+                        })?);
+                        let loaded = match await_database_operation_or_stop(
+                            read_checkpoint(
+                                worker.as_ref().expect("worker just created"),
                                 &binding.checkpoint,
-                                state.revision,
-                                &candidate,
-                                max_consecutive_failures,
-                                nack_backoff,
-                                &mut consecutive_checkpoint_failures,
-                                &source_id,
-                                batch_id,
                                 &effect_handler,
-                                &mut metrics,
-                                &lease.abandoned,
-                                &mut ctrl_msg_recv,
-                                &stopping,
-                                &admission,
-                            )
-                            .await?,
-                            };
-                            let committed = match committed {
-                                CommitOutcome::Committed(committed) => committed,
-                                CommitOutcome::Stopped(stop) => {
-                                    return Ok(stopped_state(stop, &mut metrics));
-                                }
-                            };
-                            // In-memory state advances only after the durable write.
-                            let rejection_recovered = state.rejection.is_some();
-                            state.commit(committed);
-                            if rejection_recovered {
-                                otel_info!(
-                                    "database_receiver.rejection_recovered",
-                                    source_id = source_id.as_str(),
-                                    message = "Downstream accepted the retried page; acknowledged progress committed"
-                                );
-                            }
-                            if admission.state.should_shed_ingress() {
-                                encoder.release_scratch();
-                            }
-                            state.schedule_after_commit(
-                                query.interval(),
-                                tokio::time::Instant::now().into_std(),
-                                admission.cycle_interrupted.get(),
-                                admission.output_stalled.replace(false),
-                            );
-                            if let Some(stop) = stopping.request.get() {
+                            ),
+                            NonInterruptible,
+                            &mut ctrl_msg_recv,
+                            &mut metrics,
+                            &lease.abandoned,
+                            &admission,
+                            &stopping,
+                        )
+                        .await?
+                        {
+                            OperationOutcome::Completed(result) => result?,
+                            OperationOutcome::Stopped(stop) => {
                                 return Ok(stopped_state(stop, &mut metrics));
                             }
-                        }
-                        NodeControlMsg::Nack(nack) => {
-                            let Some(batch_id) =
-                                batch_id_from_call_data(&nack.unwind.route.calldata, generation)
-                            else {
-                                count_stale_feedback(&mut metrics);
-                                continue;
-                            };
-                            if state.pending_id() != Some(batch_id) {
-                                count_stale_feedback(&mut metrics);
-                                continue;
-                            }
-                            if let Some(metrics) = metrics.as_mut() {
-                                metrics.record_feedback(if nack.permanent {
-                                    Outcome::Refused
-                                } else {
-                                    Outcome::Failure
-                                });
-                            }
-                            // Count saved pre-drain feedback without scheduling
-                            // replay or entering permanent-rejection recovery.
-                            if let Some(stop) = stopping.request.get() {
-                                return Ok(stopped_state(stop, &mut metrics));
-                            }
-                            if nack.permanent || state.rejection.is_some() {
-                                let delay = state.reject(
-                                    query.on_permanent_nack(),
-                                    tokio::time::Instant::now().into_std(),
-                                );
-                                encoder.release_scratch();
-                                admission.interrupt_cycle();
-                                // Downstream reasons may contain customer data; report only fixed context.
-                                match delay {
-                                    None => otel_warn!(
-                                        "database_receiver.source_paused",
-                                        source_id = source_id.as_str(),
-                                        batch_id = batch_id,
-                                        message = "Downstream permanently rejected the page; source paused with checkpoint unchanged. Repair downstream and restart this source to resume"
-                                    ),
-                                    Some(delay) => {
-                                        if let Some(metrics) = metrics.as_mut() {
-                                            metrics.operational.replays.add(1);
-                                        }
-                                        otel_warn!(
-                                            "database_receiver.rejection_retry_scheduled",
-                                            source_id = source_id.as_str(),
-                                            batch_id = batch_id,
-                                            backoff_millis = delay.as_millis() as u64,
-                                            message = "Rejected page retained as uncommitted progress; explicit retry policy will re-query after backoff"
-                                        );
-                                    }
-                                }
-                                if let Some(stop) = stopping.request.get() {
-                                    return Ok(stopped_state(stop, &mut metrics));
-                                }
-                                continue;
-                            }
-                            if let Some(delay) = state.nack(
-                                batch_id, tokio::time::Instant::now().into_std(), nack_backoff,
-                            ) {
-                                if let Some(metrics) = metrics.as_mut() {
-                                    metrics.operational.replays.add(1);
-                                }
-                                otel_warn!(
-                                    "database_receiver.page_nacked",
-                                    source_id = source_id.as_str(),
-                                    batch_id = batch_id,
-                                    backoff_millis = delay.as_millis() as u64,
-                                    message = "Database receiver will replay retained encoded bytes without querying"
-                                );
-                                if let Some(stop) = stopping.request.get() {
-                                    return Ok(stopped_state(stop, &mut metrics));
-                                }
-                            }
-                        }
-                        NodeControlMsg::DrainIngress { deadline, .. } => {
-                            state.begin_drain();
-                            let stop = stopping.record(StopRequest::Drain(deadline), Instant::now());
-                            if state.pending_id().is_some() {
-                                otel_info!(
-                                    "database_receiver.pending_page_deferred",
-                                    source_id = source_id.as_str(),
-                                    message = "Drain stops without waiting for downstream feedback; unacknowledged progress may replay after restart"
-                                );
-                            }
-                            // Downstream shutdown (and its flush) may require us to
-                            // report drained first. Do not spend the stop budget on
-                            // feedback that cannot arrive until after cleanup.
-                            return Ok(stopped_state(stop, &mut metrics));
-                        }
-                        NodeControlMsg::Shutdown { deadline, .. } => {
-                            let stop = stopping.record(StopRequest::Shutdown(deadline), Instant::now());
-                            return Ok(stopped_state(stop, &mut metrics));
-                        }
-                        _ => {}
+                        };
+                        (binding.lease.generation(), loaded, None)
                     }
-                }
-
-                () = poll_due(state.next_poll, can_poll), if can_poll => {
-                    ensure_authority()?;
-                    let now = tokio::time::Instant::now().into_std();
-                    if state.cycle.is_none() {
-                        admission.cycle_interrupted.set(false);
-                        admission.output_stalled.set(false);
-                    }
-                    // A ready timer does not authorize another page after the
-                    // active cycle's budget or an intervening pressure event.
-                    if !state.try_begin_poll(query.interval(), now, admission.cycle_interrupted.get()) {
-                        continue;
-                    }
-                    if state.retained.is_none() {
-                        let cursor = state.committed.clone();
-                        let page = loop {
-                            if database_retry.failures > 0
-                                && let Some(stop) = wait_database_retry(
-                                    Instant::now(), &mut ctrl_msg_recv, &mut metrics,
-                                    &admission, &stopping,
-                                ).await?
-                            {
-                                return Ok(stopped_state(stop, &mut metrics));
-                            }
-                            ensure_authority()?;
-                            let collection = metrics.as_mut().map(DatabaseReceiverMetrics::begin_collection);
-                            let on_failure = || {
-                                if let Some(collection) = &collection {
-                                    collection.cancel();
-                                }
-                            };
-                            let page = match adapter.begin_operation() {
-                                Ok(cancellation) => match await_database_operation_or_stop(
-                                    adapter.execute(&query, &cursor, &on_failure),
-                                    cancellation,
-                                    &mut ctrl_msg_recv,
-                                    &mut metrics,
-                                    &lease.abandoned,
-                                    &admission,
-                                    &stopping,
-                                ).await? {
-                                    OperationOutcome::Completed(result) => result,
-                                    OperationOutcome::Stopped(stop) => {
+                    Progress::Distributed(_, authority) => {
+                        otel_info!("database_receiver.standby", source_id = source_id.as_str());
+                        let acquire = authority.acquire();
+                        tokio::pin!(acquire);
+                        let Ownership {
+                            generation,
+                            cutoff: deadline,
+                            checkpoint,
+                        } = loop {
+                            tokio::select! {
+                                biased;
+                                control = ctrl_msg_recv.recv() => {
+                                    let Some(control) = handle_common_control(
+                                        control.map_err(Error::ChannelRecvError)?, &mut metrics, &admission,
+                                    ) else { continue };
+                                    count_discarded_feedback(&control, &mut metrics);
+                                    if let Some(stop) = stop_request(&control) {
+                                        let stop = stopping.record(stop, Instant::now());
                                         return Ok(stopped_state(stop, &mut metrics));
                                     }
-                                },
-                                Err(error) => Err(error),
-                            };
-                            match page {
-                                Ok(page) => {
-                                    database_retry.recovered(&source_id);
-                                    break page;
                                 }
-                                Err(error) => {
-                                    if let Some(metrics) = metrics.as_mut() {
-                                        metrics.collection_failed();
-                                        metrics.operational.query_failures.add(1);
-                                    }
-                                    if A::should_pause_source(&error) {
-                                        state.pause_source();
-                                        admission.interrupt_cycle();
-                                        encoder.release_scratch();
-                                        otel_warn!(
-                                            "database_receiver.source_paused",
-                                            source_id = source_id.as_str(),
-                                            error = %error,
-                                            message = "Database query exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
-                                        );
-                                        continue 'receiver;
-                                    }
-                                    database_retry.failed::<A>(
-                                        error, "execute", &source_id, &effect_handler,
-                                    )?;
-                                    admission.interrupt_cycle();
-                                    encoder.release_scratch();
-                                    match prepare_database(
-                                        &mut adapter, &query, &mut database_retry, &source_id,
-                                        &mut ctrl_msg_recv, &effect_handler, &mut metrics,
-                                        &lease.abandoned, &admission, &stopping, &cutoff,
-                                    ).await? {
-                                        OperationOutcome::Completed(_) => {}
-                                        OperationOutcome::Stopped(stop) => {
-                                            return Ok(stopped_state(stop, &mut metrics));
-                                        }
-                                    }
-                                }
+                                result = &mut acquire => break result.map_err(|error| {
+                                    receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
+                                })?,
                             }
                         };
-                        let observed_time = observed_time_unix_nano().map_err(|error| {
-                            receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
-                        })?;
-                        let limit = query.max_batch_bytes();
-                        // One bounded page per receiver; encoding is CPU-intensive and
-                        // must not monopolize the thread-per-core engine runtime.
-                        // Move the single-owner cache into the job and back, avoiding
-                        // per-poll configuration clones or a shared mutable cache.
-                        let validation_cursor = state.committed.clone();
-                        let encoding = worker.run(move || {
-                            let encoded = ensure_page_advanced(&validation_cursor, &page)
-                                .map(|()| encoder.encode_page(page, observed_time, limit));
-                            (encoder, encoded)
-                        }).map_err(|error| receiver_error(
-                            &effect_handler, ReceiverErrorKind::Other, error,
-                        ))?;
-                        let (returned_encoder, encoded) = match await_database_operation_or_stop(
-                            encoding, NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
-                        ).await? {
-                            OperationOutcome::Completed(result) => result,
-                            OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
-                        }.map_err(|error| receiver_error(
-                            &effect_handler, ReceiverErrorKind::Other, error,
-                        ))?;
-                        encoder = returned_encoder;
-                        if admission.state.should_shed_ingress() {
-                            encoder.release_scratch();
-                        }
-                        let encoded = encoded.map_err(|error| {
-                            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
-                        })?;
-                        let encoded = match encoded {
-                            Ok(Some(encoded)) => encoded,
-                            Ok(None) => {
-                                if let Some(metrics) = metrics.as_mut() {
-                                    metrics.collection_succeeded();
-                                }
-                                state.finish_cycle(query.interval(), tokio::time::Instant::now().into_std());
-                                continue;
-                            }
-                            Err(error) => {
-                                if let Some(metrics) = metrics.as_mut() {
-                                    metrics.collection_failed();
-                                }
-                                if should_pause_encoding_error(&error) {
-                                    state.pause_source();
-                                    admission.interrupt_cycle();
-                                    encoder.release_scratch();
-                                    otel_warn!(
-                                        "database_receiver.source_paused",
-                                        source_id = source_id.as_str(),
-                                        error = %error,
-                                        message = "Snapshot encoding exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
-                                    );
-                                    continue 'receiver;
-                                }
-                                // An oversized first row or an invalid mapping
-                                // cannot be skipped without losing data.
-                                return Err(receiver_error(
-                                    &effect_handler,
-                                    ReceiverErrorKind::Configuration,
-                                    error,
-                                ));
-                            }
-                        };
-                        ensure_cursor_advanced(&state.committed, &encoded.candidate).map_err(|error| {
-                            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
-                        })?;
-                        if let Some(metrics) = metrics.as_mut() {
-                            metrics.collection_succeeded();
-                            metrics.operational.retained_bytes.set(encoded.encoded_bytes as u64);
-                            metrics.operational.event_time_fallbacks.add(encoded.event_time_fallbacks as u64);
-                        }
-                        if encoded.event_time_fallbacks > 0 {
-                            otel_warn!(
-                                "database_receiver.event_time_fallback",
-                                source_id = source_id.as_str(),
-                                records = encoded.event_time_fallbacks as u64,
-                                message = "Database records used observation time because source event time was outside the OTLP range"
-                            );
-                        }
-                        state.retain(encoded, nack_backoff);
+                        epoch = Some(generation);
+                        cutoff.set(Some(deadline));
+                        (
+                            generation.get(),
+                            checkpoint,
+                            Some((authority.as_ref(), generation)),
+                        )
                     }
-
+                };
+                if worker.is_none() {
+                    worker = Some(ScraperWorker::new().map_err(|error| {
+                        receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+                    })?);
+                }
+                let worker = worker.as_ref().expect("scraper worker initialized");
+                let ensure_authority = || {
+                    check_cutoff(&cutoff).map_err(|error| {
+                        receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+                    })
+                };
+                let finite = authority.is_some_and(|(authority, _)| authority.finite());
+                let run = async {
                     ensure_authority()?;
-                    let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
-                    // The pristine context never receives a subscription. Cloning
-                    // pdata shares its immutable Bytes allocation, not row/encoding work.
-                    let mut pdata = retained.pdata.clone();
-                    let row_count = retained.row_count;
-                    let encoded_bytes = retained.encoded_bytes;
-                    let deferred_rows = retained.deferred_rows;
+                    // Poll timers and cycle budgets share Tokio's monotonic clock. Native
+                    // worker and stop deadlines keep their existing host-clock semantics.
+                    let mut state = ReceiverState::new(
+                        loaded.unwrap_or_else(|| CheckpointState {
+                            revision: 0,
+                            cursor: query.watermark().initial(),
+                        }),
+                        tokio::time::Instant::now().into_std(),
+                        query.catch_up(),
+                    );
+                    query
+                        .watermark()
+                        .validate_cursor(&state.committed)
+                        .map_err(|error| {
+                            receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
+                        })?;
+                    if telemetry_timer.is_none() {
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics.record_lifecycle(DatabaseLifecycle::Start);
+                        }
+                        telemetry_timer = Some(
+                            effect_handler
+                                .start_periodic_telemetry(Duration::from_secs(1))
+                                .await?,
+                        );
+                    }
+                    otel_info!(
+                        "database_receiver.start",
+                        source_id = source_id.as_str(),
+                        db_system = adapter.system().as_str(),
+                        checkpoint_revision = state.revision,
+                        ownership_generation = generation
+                    );
 
-                    let batch_id = state.next_batch_id;
-                    let mut call_data = CallData::new();
-                    call_data.push(Context8u8::from(batch_id));
-                    call_data.push(Context8u8::from(generation));
-                    effect_handler.subscribe_to(Interests::ACKS_OR_NACKS, call_data, &mut pdata);
-                    match send_or_stop(
-                        pdata,
+                    let mut database_retry = DatabaseRetry::default();
+                    let columns = match prepare_database(
+                        &mut adapter,
+                        &query,
+                        &mut database_retry,
+                        &source_id,
                         &mut ctrl_msg_recv,
                         &effect_handler,
-                        &mut state,
                         &mut metrics,
-                        &stopping,
-                        &mut deferred_feedback,
-                        generation,
+                        &lease.abandoned,
                         &admission,
+                        &stopping,
                         &cutoff,
                     )
                     .await?
                     {
-                        SendOutcome::Sent => {}
-                        SendOutcome::Stopped(stop) => {
-                            return Ok(stopped_state(stop, &mut metrics));
+                        OperationOutcome::Completed(columns) => columns,
+                        OperationOutcome::Stopped(stop) => {
+                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                        }
+                    };
+                    let mut encoder = OtlpPageEncoder::new(
+                        adapter.system(),
+                        source_id.clone(),
+                        query.output().clone(),
+                        columns,
+                    )
+                    .map_err(|error| {
+                        receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
+                    })?;
+
+                    let mut consecutive_checkpoint_failures = 0_u32;
+                    let mut deferred_feedback = None;
+
+                    'receiver: loop {
+                        ensure_authority()?;
+                        if let Some(stop) = stopping.request.get()
+                            && !matches!(
+                                (&stop, &deferred_feedback),
+                                (
+                                    StopRequest::Drain(_),
+                                    Some(NodeControlMsg::Ack(_) | NodeControlMsg::Nack(_))
+                                )
+                            )
+                        {
+                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                        }
+                        if let Some(metrics) = metrics.as_mut() {
+                            metrics
+                                .operational
+                                .rejection_paused
+                                .set(u64::from(state.rejection_paused()));
+                            metrics.operational.retained_bytes.set(
+                                state
+                                    .retained
+                                    .as_ref()
+                                    .map_or(0, |page| page.encoded.encoded_bytes as u64),
+                            );
+                        }
+                        // I/O helpers may have consumed pressure updates, including on an
+                        // empty query. Reconcile pressure whenever encoder ownership is local.
+                        let pressure_paused = pause_for_pressure(
+                            &admission,
+                            &mut state,
+                            &mut encoder,
+                            query.interval(),
+                            tokio::time::Instant::now().into_std(),
+                        );
+                        let can_poll = state.can_fetch_or_replay(pressure_paused);
+                        tokio::select! {
+                            biased;
+
+                            control = async {
+                                match deferred_feedback.take() {
+                                    Some(control) => Ok(control),
+                                    None => ctrl_msg_recv.recv().await,
+                                }
+                            } => {
+                                let Some(control) = handle_common_control(
+                                    control.map_err(Error::ChannelRecvError)?, &mut metrics, &admission,
+                                ) else { continue };
+                                match control {
+                                    NodeControlMsg::Ack(ack) => {
+                                        let Some(batch_id) = batch_id_from_call_data(&ack.unwind.route.calldata, generation)
+                                        else {
+                                            count_stale_feedback(&mut metrics);
+                                            continue;
+                                        };
+                                        let Some(candidate) = state.ack_candidate(batch_id) else {
+                                            // Late or duplicate feedback cannot advance state.
+                                            count_stale_feedback(&mut metrics);
+                                            continue;
+                                        };
+                                        // Feedback itself can own the same encoded allocation.
+                                        drop(ack);
+                                        if let Some(metrics) = metrics.as_mut() {
+                                            metrics.record_feedback(Outcome::Success);
+                                            metrics.operational.retained_bytes.set(0);
+                                        }
+                                        ensure_authority()?;
+                                        let committed = match source {
+                                        Progress::Distributed(_, authority) => {
+                                            let write = authority.commit(
+                                                epoch.expect("distributed epoch acquired"), state.revision, &candidate,
+                                            ).await;
+                                            if let Some(metrics) = metrics.as_mut() {
+                                                metrics.record_checkpoint(if write.is_ok() { Outcome::Success } else { Outcome::Failure });
+                                            }
+                                            CommitOutcome::Committed(write.map_err(|error| {
+                                                receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
+                                            })?)
+                                        }
+                                        Progress::Local(binding) => commit_checkpoint(
+                                            worker,
+                                            &binding.checkpoint,
+                                            state.revision,
+                                            &candidate,
+                                            max_consecutive_failures,
+                                            nack_backoff,
+                                            &mut consecutive_checkpoint_failures,
+                                            &source_id,
+                                            batch_id,
+                                            &effect_handler,
+                                            &mut metrics,
+                                            &lease.abandoned,
+                                            &mut ctrl_msg_recv,
+                                            &stopping,
+                                            &admission,
+                                        )
+                                        .await?,
+                                        };
+                                        let committed = match committed {
+                                            CommitOutcome::Committed(committed) => committed,
+                                            CommitOutcome::Stopped(stop) => {
+                                                return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                            }
+                                        };
+                                        // In-memory state advances only after the durable write.
+                                        let rejection_recovered = state.rejection.is_some();
+                                        state.commit(committed);
+                                        if rejection_recovered {
+                                            otel_info!(
+                                                "database_receiver.rejection_recovered",
+                                                source_id = source_id.as_str(),
+                                                message = "Downstream accepted the retried page; acknowledged progress committed"
+                                            );
+                                        }
+                                        if admission.state.should_shed_ingress() {
+                                            encoder.release_scratch();
+                                        }
+                                        state.schedule_after_commit(
+                                            query.interval(),
+                                            tokio::time::Instant::now().into_std(),
+                                            admission.cycle_interrupted.get(),
+                                            admission.output_stalled.replace(false),
+                                        );
+                                        if let Some(stop) = stopping.request.get() {
+                                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                        }
+                                    }
+                                    NodeControlMsg::Nack(nack) => {
+                                        let Some(batch_id) =
+                                            batch_id_from_call_data(&nack.unwind.route.calldata, generation)
+                                        else {
+                                            count_stale_feedback(&mut metrics);
+                                            continue;
+                                        };
+                                        if state.pending_id() != Some(batch_id) {
+                                            count_stale_feedback(&mut metrics);
+                                            continue;
+                                        }
+                                        if let Some(metrics) = metrics.as_mut() {
+                                            metrics.record_feedback(if nack.permanent {
+                                                Outcome::Refused
+                                            } else {
+                                                Outcome::Failure
+                                            });
+                                        }
+                                        // Count saved pre-drain feedback without scheduling
+                                        // replay or entering permanent-rejection recovery.
+                                        if let Some(stop) = stopping.request.get() {
+                                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                        }
+                                        if nack.permanent || state.rejection.is_some() {
+                                            let delay = state.reject(
+                                                query.on_permanent_nack(),
+                                                tokio::time::Instant::now().into_std(),
+                                            );
+                                            encoder.release_scratch();
+                                            admission.interrupt_cycle();
+                                            // Downstream reasons may contain customer data; report only fixed context.
+                                            match delay {
+                                                None => otel_warn!(
+                                                    "database_receiver.source_paused",
+                                                    source_id = source_id.as_str(),
+                                                    batch_id = batch_id,
+                                                    message = "Downstream permanently rejected the page; source paused with checkpoint unchanged. Repair downstream and restart this source to resume"
+                                                ),
+                                                Some(delay) => {
+                                                    if let Some(metrics) = metrics.as_mut() {
+                                                        metrics.operational.replays.add(1);
+                                                    }
+                                                    otel_warn!(
+                                                        "database_receiver.rejection_retry_scheduled",
+                                                        source_id = source_id.as_str(),
+                                                        batch_id = batch_id,
+                                                        backoff_millis = delay.as_millis() as u64,
+                                                        message = "Rejected page retained as uncommitted progress; explicit retry policy will re-query after backoff"
+                                                    );
+                                                }
+                                            }
+                                            if let Some(stop) = stopping.request.get() {
+                                                return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                            }
+                                            continue;
+                                        }
+                                        if let Some(delay) = state.nack(
+                                            batch_id, tokio::time::Instant::now().into_std(), nack_backoff,
+                                        ) {
+                                            if let Some(metrics) = metrics.as_mut() {
+                                                metrics.operational.replays.add(1);
+                                            }
+                                            otel_warn!(
+                                                "database_receiver.page_nacked",
+                                                source_id = source_id.as_str(),
+                                                batch_id = batch_id,
+                                                backoff_millis = delay.as_millis() as u64,
+                                                message = "Database receiver will replay retained encoded bytes without querying"
+                                            );
+                                            if let Some(stop) = stopping.request.get() {
+                                                return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                            }
+                                        }
+                                    }
+                                    NodeControlMsg::DrainIngress { deadline, .. } => {
+                                        state.begin_drain();
+                                        let stop = stopping.record(StopRequest::Drain(deadline), Instant::now());
+                                        if state.pending_id().is_some() {
+                                            otel_info!(
+                                                "database_receiver.pending_page_deferred",
+                                                source_id = source_id.as_str(),
+                                                message = "Drain stops without waiting for downstream feedback; unacknowledged progress may replay after restart"
+                                            );
+                                        }
+                                        // Downstream shutdown (and its flush) may require us to
+                                        // report drained first. Do not spend the stop budget on
+                                        // feedback that cannot arrive until after cleanup.
+                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                    }
+                                    NodeControlMsg::Shutdown { deadline, .. } => {
+                                        let stop = stopping.record(StopRequest::Shutdown(deadline), Instant::now());
+                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            () = poll_due(state.next_poll, can_poll), if can_poll => {
+                                ensure_authority()?;
+                                let now = tokio::time::Instant::now().into_std();
+                                if state.cycle.is_none() {
+                                    admission.cycle_interrupted.set(false);
+                                    admission.output_stalled.set(false);
+                                }
+                                // A ready timer does not authorize another page after the
+                                // active cycle's budget or an intervening pressure event.
+                                if !state.try_begin_poll(query.interval(), now, admission.cycle_interrupted.get()) {
+                                    continue;
+                                }
+                                if state.retained.is_none() {
+                                    let cursor = state.committed.clone();
+                                    let page = loop {
+                                        if database_retry.failures > 0
+                                            && let Some(stop) = wait_database_retry(
+                                                Instant::now(), &mut ctrl_msg_recv, &mut metrics,
+                                                &admission, &stopping,
+                                            ).await?
+                                        {
+                                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                        }
+                                        ensure_authority()?;
+                                        let collection = metrics.as_mut().map(DatabaseReceiverMetrics::begin_collection);
+                                        let on_failure = || {
+                                            if let Some(collection) = &collection {
+                                                collection.cancel();
+                                            }
+                                        };
+                                        let page = match adapter.begin_operation() {
+                                            Ok(cancellation) => match await_database_operation_or_stop(
+                                                adapter.execute(&query, &cursor, &on_failure),
+                                                cancellation,
+                                                &mut ctrl_msg_recv,
+                                                &mut metrics,
+                                                &lease.abandoned,
+                                                &admission,
+                                                &stopping,
+                                            ).await? {
+                                                OperationOutcome::Completed(result) => result,
+                                                OperationOutcome::Stopped(stop) => {
+                                                    return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                }
+                                            },
+                                            Err(error) => Err(error),
+                                        };
+                                        match page {
+                                            Ok(page) => {
+                                                database_retry.recovered(&source_id);
+                                                break page;
+                                            }
+                                            Err(error) => {
+                                                if let Some(metrics) = metrics.as_mut() {
+                                                    metrics.collection_failed();
+                                                    metrics.operational.query_failures.add(1);
+                                                }
+                                                if A::should_pause_source(&error) {
+                                                    state.pause_source();
+                                                    admission.interrupt_cycle();
+                                                    encoder.release_scratch();
+                                                    otel_warn!(
+                                                        "database_receiver.source_paused",
+                                                        source_id = source_id.as_str(),
+                                                        error = %error,
+                                                        message = "Database query exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
+                                                    );
+                                                    continue 'receiver;
+                                                }
+                                                database_retry.failed::<A>(
+                                                    error, "execute", &source_id, &effect_handler,
+                                                )?;
+                                                admission.interrupt_cycle();
+                                                encoder.release_scratch();
+                                                match prepare_database(
+                                                    &mut adapter, &query, &mut database_retry, &source_id,
+                                                    &mut ctrl_msg_recv, &effect_handler, &mut metrics,
+                                                    &lease.abandoned, &admission, &stopping, &cutoff,
+                                                ).await? {
+                                                    OperationOutcome::Completed(_) => {}
+                                                    OperationOutcome::Stopped(stop) => {
+                                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                    // This probe starts at the durable cursor with no retained
+                                    // page; a nonempty page, even a complete one, still needs ACK.
+                                    if finite && page.is_empty()
+                                        && page.completion == crate::database::QueryCompletion::Complete
+                                    {
+                                        if let Some(metrics) = metrics.as_mut() {
+                                            metrics.collection_succeeded();
+                                        }
+                                        return Ok(EpochExit::Exhausted { revision: state.revision });
+                                    }
+                                    let observed_time = observed_time_unix_nano().map_err(|error| {
+                                        receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
+                                    })?;
+                                    let limit = query.max_batch_bytes();
+                                    // One bounded page per receiver; encoding is CPU-intensive and
+                                    // must not monopolize the thread-per-core engine runtime.
+                                    // Move the single-owner cache into the job and back, avoiding
+                                    // per-poll configuration clones or a shared mutable cache.
+                                    let validation_cursor = state.committed.clone();
+                                    let encoding = worker.run(move || {
+                                        let encoded = ensure_page_advanced(&validation_cursor, &page)
+                                            .map(|()| encoder.encode_page(page, observed_time, limit));
+                                        (encoder, encoded)
+                                    }).map_err(|error| receiver_error(
+                                        &effect_handler, ReceiverErrorKind::Other, error,
+                                    ))?;
+                                    let (returned_encoder, encoded) = match await_database_operation_or_stop(
+                                        encoding, NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
+                                    ).await? {
+                                        OperationOutcome::Completed(result) => result,
+                                        OperationOutcome::Stopped(stop) => return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics))),
+                                    }.map_err(|error| receiver_error(
+                                        &effect_handler, ReceiverErrorKind::Other, error,
+                                    ))?;
+                                    encoder = returned_encoder;
+                                    if admission.state.should_shed_ingress() {
+                                        encoder.release_scratch();
+                                    }
+                                    let encoded = encoded.map_err(|error| {
+                                        receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
+                                    })?;
+                                    let encoded = match encoded {
+                                        Ok(Some(encoded)) => encoded,
+                                        Ok(None) => {
+                                            if let Some(metrics) = metrics.as_mut() {
+                                                metrics.collection_succeeded();
+                                            }
+                                            state.finish_cycle(query.interval(), tokio::time::Instant::now().into_std());
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            if let Some(metrics) = metrics.as_mut() {
+                                                metrics.collection_failed();
+                                            }
+                                            if should_pause_encoding_error(&error) {
+                                                state.pause_source();
+                                                admission.interrupt_cycle();
+                                                encoder.release_scratch();
+                                                otel_warn!(
+                                                    "database_receiver.source_paused",
+                                                    source_id = source_id.as_str(),
+                                                    error = %error,
+                                                    message = "Snapshot encoding exceeded a source-local bound; source paused with checkpoint unchanged. Repair the query or limits and restart this source to resume"
+                                                );
+                                                continue 'receiver;
+                                            }
+                                            // An oversized first row or an invalid mapping
+                                            // cannot be skipped without losing data.
+                                            return Err(receiver_error(
+                                                &effect_handler,
+                                                ReceiverErrorKind::Configuration,
+                                                error,
+                                            ));
+                                        }
+                                    };
+                                    ensure_cursor_advanced(&state.committed, &encoded.candidate).map_err(|error| {
+                                        receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
+                                    })?;
+                                    if let Some(metrics) = metrics.as_mut() {
+                                        metrics.collection_succeeded();
+                                        metrics.operational.retained_bytes.set(encoded.encoded_bytes as u64);
+                                        metrics.operational.event_time_fallbacks.add(encoded.event_time_fallbacks as u64);
+                                    }
+                                    if encoded.event_time_fallbacks > 0 {
+                                        otel_warn!(
+                                            "database_receiver.event_time_fallback",
+                                            source_id = source_id.as_str(),
+                                            records = encoded.event_time_fallbacks as u64,
+                                            message = "Database records used observation time because source event time was outside the OTLP range"
+                                        );
+                                    }
+                                    state.retain(encoded, nack_backoff);
+                                }
+
+                                ensure_authority()?;
+                                let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
+                                // The pristine context never receives a subscription. Cloning
+                                // pdata shares its immutable Bytes allocation, not row/encoding work.
+                                let mut pdata = retained.pdata.clone();
+                                let row_count = retained.row_count;
+                                let encoded_bytes = retained.encoded_bytes;
+                                let deferred_rows = retained.deferred_rows;
+
+                                let batch_id = state.next_batch_id;
+                                let mut call_data = CallData::new();
+                                call_data.push(Context8u8::from(batch_id));
+                                call_data.push(Context8u8::from(generation));
+                                effect_handler.subscribe_to(Interests::ACKS_OR_NACKS, call_data, &mut pdata);
+                                match send_or_stop(
+                                    pdata,
+                                    &mut ctrl_msg_recv,
+                                    &effect_handler,
+                                    &mut state,
+                                    &mut metrics,
+                                    &stopping,
+                                    &mut deferred_feedback,
+                                    generation,
+                                    &admission,
+                                    &cutoff,
+                                )
+                                .await?
+                                {
+                                    SendOutcome::Sent => {}
+                                    SendOutcome::Stopped(stop) => {
+                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                    }
+                                }
+                                // Record only after delivery is confirmed by send success
+                                // or its matching ACK, keeping the emitted ID consistent.
+                                state.record_sent();
+                                if let Some(metrics) = metrics.as_mut() {
+                                    metrics.operational.batches_sent.add(1);
+                                    metrics.operational.rows_sent.add(row_count as u64);
+                                    metrics.operational.encoded_bytes_sent.add(encoded_bytes as u64);
+                                }
+                                otel_debug!(
+                                    "database_receiver.page_sent",
+                                    source_id = source_id.as_str(),
+                                    batch_id = batch_id,
+                                    rows = row_count as u64,
+                                    encoded_bytes = encoded_bytes as u64,
+                                    deferred_rows = deferred_rows as u64
+                                );
+                            }
                         }
                     }
-                    // Record only after delivery is confirmed by send success
-                    // or its matching ACK, keeping the emitted ID consistent.
-                    state.record_sent();
-                    if let Some(metrics) = metrics.as_mut() {
-                        metrics.operational.batches_sent.add(1);
-                        metrics.operational.rows_sent.add(row_count as u64);
-                        metrics.operational.encoded_bytes_sent.add(encoded_bytes as u64);
-                    }
-                    otel_debug!(
-                        "database_receiver.page_sent",
-                        source_id = source_id.as_str(),
-                        batch_id = batch_id,
-                        rows = row_count as u64,
-                        encoded_bytes = encoded_bytes as u64,
-                        deferred_rows = deferred_rows as u64
-                    );
-                }
+                };
+                let outcome = match authority {
+                    Some((authority, generation)) => tokio::select! {
+                        biased;
+                        error = maintain_authority(authority, generation, &cutoff) => {
+                            otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
+                            Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, error))
+                        }
+                        result = run => result,
+                    },
+                    None => run.await,
+                }?;
+                let revision = match outcome {
+                    EpochExit::Stopped(terminal) => return Ok(terminal),
+                    EpochExit::Exhausted { revision } => revision,
+                };
+                let (authority, generation) = authority.expect("finite distributed epoch acquired");
+                ensure_authority()?;
+                authority
+                    .complete(generation, revision)
+                    .await
+                    .map_err(|error| {
+                        receiver_error(
+                            &effect_handler,
+                            ReceiverErrorKind::Other,
+                            AuthorityLost(error),
+                        )
+                    })?;
+                epoch = None;
+                cutoff.set(None);
             }
-        }
         };
-        match authority {
-            Some((authority, generation)) => tokio::select! {
+        let result = match source {
+            Progress::Distributed(_, authority) => tokio::select! {
                 biased;
-                error = maintain_authority(authority, generation, &cutoff) => {
-                    otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
-                    Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, error))
+                result = execute => result,
+                result = authority.coordinate() => {
+                    let error = result.err().unwrap_or_else(|| "source coordination stopped unexpectedly".into());
+                    Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error)))
                 }
-                result = run => result,
             },
-            None => run.await,
-        }
-        }.await;
+            Progress::Local(_) => execute.await,
+        };
         if let Some(metrics) = metrics.as_mut() {
             metrics.collection_failed();
         }

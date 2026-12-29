@@ -892,17 +892,19 @@ struct TestAuthority {
     committed: Rc<RefCell<Vec<CommitAttempt>>>,
     shutdown_joined: Rc<Cell<bool>>,
     released: Rc<Cell<bool>>,
+    completed: Option<Rc<Cell<bool>>>,
 }
 
 #[async_trait(?Send)]
 impl SourceAuthority for TestAuthority {
     async fn acquire(&self) -> Result<Ownership, AuthorityError> {
+        let next = self.completed.as_ref().is_some_and(|done| done.get());
         Ok(Ownership {
-            generation: NonZeroU64::new(7).unwrap(),
+            generation: NonZeroU64::new(if next { 8 } else { 7 }).unwrap(),
             cutoff: Instant::now() + Duration::from_secs(60),
             checkpoint: Some(CheckpointState {
-                revision: 3,
-                cursor: Cursor::composite("2026-01-01 00:00:00".into(), 40),
+                revision: if next { 0 } else { 3 },
+                cursor: Cursor::composite("2026-01-01 00:00:00".into(), if next { 39 } else { 40 }),
             }),
         })
     }
@@ -926,8 +928,19 @@ impl SourceAuthority for TestAuthority {
         })
     }
 
+    fn finite(&self) -> bool {
+        self.completed.is_some()
+    }
+
+    async fn complete(&self, generation: NonZeroU64, revision: u64) -> Result<(), AuthorityError> {
+        assert_eq!((generation.get(), revision), (7, 4));
+        let done = self.completed.as_ref().expect("finite receiver");
+        assert!(!done.replace(true), "completion is called only once");
+        Ok(())
+    }
+
     async fn release(&self, generation: NonZeroU64) -> Result<(), AuthorityError> {
-        assert_eq!(generation.get(), 7);
+        assert_eq!(generation.get(), if self.finite() { 8 } else { 7 });
         assert!(self.shutdown_joined.get());
         self.released.set(true);
         Ok(())
@@ -972,6 +985,7 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
                 committed: Rc::clone(&committed),
                 shutdown_joined,
                 released: Rc::clone(&released),
+                completed: None,
             }),
         ),
         checkpoint.nack_backoff,
@@ -1020,6 +1034,107 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
     assert_eq!(commits[0].2.as_composite().unwrap().tie_breaker, 41);
     assert!(released.get());
     assert!(store.read().unwrap().is_none());
+}
+
+/// Scenario: A finite task yields its final page, then an empty probe, and the next task reuses batch ID 1.
+/// Guarantees: Only the ACKed cursor completes the first task, and its feedback cannot commit the next task.
+#[test]
+fn finite_task_requires_ack_and_exhaustion_before_next_generation() {
+    let directory = tempfile::tempdir_in(".").expect("checkpoint test directory");
+    let checkpoint = CheckpointConfig {
+        directory: directory.path().to_string_lossy().into_owned(),
+        on_nack: OnNack::Rewind,
+        on_permanent_nack: OnPermanentNack::Pause,
+        nack_backoff: Duration::from_millis(10),
+        max_consecutive_failures: 3,
+    };
+    let store = CheckpointStore::new(
+        directory.path(),
+        "group",
+        "pipeline",
+        "fake",
+        "finite-source",
+        "fingerprint".into(),
+    );
+    let _probe_guard = SourceLease::acquire(store.lease_key()).unwrap();
+    let committed = Rc::new(RefCell::new(Vec::new()));
+    let fetched = Rc::new(RefCell::new(Vec::new()));
+    let completed = Rc::new(Cell::new(false));
+    let released = Rc::new(Cell::new(false));
+    let shutdown_joined = Rc::new(Cell::new(false));
+    let receiver = DatabaseReceiver::new_distributed(
+        BacklogAdapter {
+            inner: FakeAdapter {
+                shutdown_joined: Rc::clone(&shutdown_joined),
+                lease_key: store.lease_key().to_path_buf(),
+            },
+            fetched: Rc::clone(&fetched),
+            delay: Duration::ZERO,
+            max_id: 41,
+            release_query: None,
+        },
+        fake_query(&checkpoint),
+        (
+            "finite-fake".into(),
+            Box::new(TestAuthority {
+                committed: Rc::clone(&committed),
+                shutdown_joined,
+                released: Rc::clone(&released),
+                completed: Some(Rc::clone(&completed)),
+            }),
+        ),
+        checkpoint.nack_backoff,
+        checkpoint.max_consecutive_failures,
+        normal_admission(),
+        None,
+    );
+    let runtime = TestRuntime::<OtapPdata>::new();
+    let wrapper = ReceiverWrapper::local(
+        receiver,
+        test_node(runtime.config().name.clone()),
+        Arc::new(NodeUserConfig::new_receiver_config(
+            "urn:otel:receiver:database_test",
+        )),
+        runtime.config(),
+    );
+    let done = Rc::clone(&completed);
+    runtime
+        .set_receiver(wrapper)
+        .run_test(|_| async {})
+        .run_validation_concurrent(|mut ctx| async move {
+            let data = ctx.recv().await.expect("first task's final page");
+            assert!(!done.get());
+            let (_, ack) = next_ack(AckMsg::new(data)).expect("first ACK");
+            ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                .await
+                .unwrap();
+
+            let data = ctx.recv().await.expect("second task's first page");
+            assert!(done.get());
+            let mut stale = CallData::new();
+            stale.push(Context8u8::from(1_u64));
+            stale.push(Context8u8::from(7_u64));
+            ctx.send_control_msg(feedback_message(true, stale))
+                .await
+                .unwrap();
+            let (_, ack) = next_ack(AckMsg::new(data)).expect("second ACK");
+            ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                .await
+                .unwrap();
+            ctx.send_control_msg(NodeControlMsg::Shutdown {
+                deadline: Instant::now() + Duration::from_secs(3),
+                reason: "task rollover verified".into(),
+            })
+            .await
+            .unwrap();
+        });
+    assert_eq!(&fetched.borrow()[..3], &[40, 41, 39]);
+    let commits = committed.borrow();
+    assert_eq!(commits.len(), 2);
+    assert_eq!((commits[0].0.get(), commits[0].1), (7, 3));
+    assert_eq!((commits[1].0.get(), commits[1].1), (8, 0));
+    assert_eq!(commits[1].2.as_composite().unwrap().tie_breaker, 40);
+    assert!(released.get());
 }
 
 fn snapshot_counter(snapshot: &MetricSetSnapshot, name: &str) -> u64 {

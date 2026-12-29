@@ -112,6 +112,8 @@ pub(crate) struct PostgreSqlAdapter {
     pub(crate) timestamp_cache: value::CursorTimestampCache,
     pub(crate) operation: Rc<Operation>,
     pub(crate) reconnect_not_before: Option<Instant>,
+    #[cfg(feature = "postgresql-leased")]
+    pub(super) task_upper: Option<super::planned::TaskUpper>,
     stopped: bool,
     shutdown_result: Option<Result<()>>,
 }
@@ -133,6 +135,8 @@ impl PostgreSqlAdapter {
             timestamp_cache: value::CursorTimestampCache::default(),
             operation: Rc::new(Operation::default()),
             reconnect_not_before: None,
+            #[cfg(feature = "postgresql-leased")]
+            task_upper: None,
             stopped: false,
             shutdown_result: None,
         })
@@ -318,6 +322,8 @@ impl DriverAdapter for PostgreSqlAdapter {
     fn classify_error(error: &Error) -> otel_arrow_dfe_engine::error::ReceiverErrorKind {
         use otel_arrow_dfe_engine::error::ReceiverErrorKind;
         match error {
+            #[cfg(feature = "postgresql-leased")]
+            Error::PlannedConfig | Error::TaskBound => ReceiverErrorKind::Configuration,
             Error::Config
             | Error::SourceQuery(_)
             | Error::Metadata
@@ -348,12 +354,20 @@ impl Drop for PostgreSqlAdapter {
 pub(crate) enum Error {
     #[error("postgresql: invalid configuration")]
     Config,
+    #[cfg(feature = "postgresql-leased")]
+    #[error(
+        "postgresql: planned mode requires the qualified fixture query and cannot be combined with leased"
+    )]
+    PlannedConfig,
     #[error(transparent)]
     SourceQuery(#[from] otel_arrow_dfe_scraper::database::SourceQueryError),
     #[error("postgresql: incompatible source metadata")]
     Metadata,
     #[error("postgresql: invalid or unsupported source value")]
     Value,
+    #[cfg(feature = "postgresql-leased")]
+    #[error("postgresql: planned task upper bound is unavailable or invalid")]
+    TaskBound,
     #[error("postgresql: protocol or memory limit exceeded")]
     Limit,
     #[error("postgresql: complete snapshot exceeds query.max_rows_per_poll ({limit} rows)")]

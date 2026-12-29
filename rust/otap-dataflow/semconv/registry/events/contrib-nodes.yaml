@@ -3415,6 +3415,7 @@ events:
         - warn
         sources:
         - crates/contrib-nodes/src/receivers/postgresql_receiver/leased.rs
+        - crates/contrib-nodes/src/receivers/postgresql_receiver/planned.rs
         availability:
         - feature = "postgresql" && feature = "postgresql-leased"
 - name: sql_server.certificate_verification_disabled

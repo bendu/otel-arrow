@@ -22,11 +22,11 @@ use tokio::sync::OnceCell;
 use tokio_postgres::{NoTls, Row, config::SslMode, types::ToSql};
 
 const REQUEST: Duration = Duration::from_secs(2);
-const RETRY: Duration = Duration::from_secs(1);
+pub(super) const RETRY: Duration = Duration::from_secs(1);
 const ELECTION_TTL: Duration = Duration::from_secs(8);
 // The SQL protocol grants 12s using database time. Measure 9s from before
 // the request so waiting for the lock and transport cannot extend authority.
-const LOCAL_TTL: Duration = Duration::from_secs(9);
+pub(super) const LOCAL_TTL: Duration = Duration::from_secs(9);
 
 // Factory construction and guard drop can occur on different engine threads.
 // This mutex protects only registration, never election or the polling path.
@@ -69,6 +69,10 @@ impl LeasedConfig {
 pub(super) enum Error {
     #[error("invalid or missing plaintext PostgreSQL coordination DSN (requires sslmode=disable)")]
     Dsn,
+    #[error(
+        "planned mode requires the source and coordination roles to use the same PostgreSQL endpoint and database"
+    )]
+    PlannedEndpoint,
     #[error("another receiver in this process already registered the leased source")]
     Duplicate,
     #[error("leased source registration unavailable")]
@@ -79,7 +83,9 @@ pub(super) enum Error {
     CandidateLost,
     #[error("PostgreSQL coordination request failed")]
     Database,
-    #[error("PostgreSQL coordination config fingerprint or mode mismatch")]
+    #[error(
+        "PostgreSQL coordination source is not bootstrapped or its identity/mode does not match"
+    )]
     Fingerprint,
     #[error("PostgreSQL coordination request timed out; outcome may be unknown")]
     Timeout,
@@ -91,10 +97,10 @@ pub(super) enum Error {
 
 pub(super) struct Leased {
     config: LeasedConfig,
-    database: tokio_postgres::Config,
-    source_id: String,
-    fingerprint: String,
-    holder: String,
+    pub(super) database: tokio_postgres::Config,
+    pub(super) source_id: String,
+    pub(super) fingerprint: String,
+    pub(super) holder: String,
     api: OnceCell<Api<Lease>>,
     local_keys: [String; 2],
 }
@@ -146,7 +152,7 @@ impl Leased {
             .await
     }
 
-    async fn candidate(
+    pub(super) async fn candidate(
         &self,
         observed: Option<&mut Option<(String, Instant)>>,
     ) -> Result<bool, Error> {
@@ -199,7 +205,7 @@ impl Leased {
         .map_err(|_| Error::Election)?
     }
 
-    async fn sql(
+    pub(super) async fn sql(
         &self,
         statement: &str,
         params: &[&(dyn ToSql + Sync)],

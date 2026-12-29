@@ -24,6 +24,8 @@ pub(crate) struct PostgreSqlReceiverConfig {
     pub checkpoint: Checkpoint,
     #[cfg(feature = "postgresql-leased")]
     pub leased: Option<super::leased::LeasedConfig>,
+    #[cfg(feature = "postgresql-leased")]
+    pub planned: Option<super::leased::LeasedConfig>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -228,6 +230,15 @@ impl PostgreSqlReceiverConfig {
 
     pub fn validate(mut self) -> ValidationResult<Validated> {
         validate_name(&self.source_id, 128)?;
+        #[cfg(feature = "postgresql-leased")]
+        if let Some(planned) = &self.planned {
+            planned.validate()?;
+            if self.leased.is_some()
+                || !super::planned::qualified_query(&self.query.statement, &self.watermark)
+            {
+                return Err(Error::PlannedConfig.into());
+            }
+        }
         #[cfg(feature = "postgresql-leased")]
         if let Some(leased) = &self.leased {
             leased.validate()?;

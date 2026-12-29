@@ -66,7 +66,8 @@ Remove-Item -Recurse -Force .otap-state\postgresql -ErrorAction SilentlyContinue
 ## Configuration
 
 For the opt-in, two-replica Kubernetes failover prototype, see the
-[leased receiver demo](fixtures/leased/README.md). Unleased configurations
+[leased receiver demo](fixtures/leased/README.md) and the separate
+[plan-and-execute demo](fixtures/planned/README.md). Unleased configurations
 continue to use the local checkpoint directory.
 
 For startup-only Azure Key Vault credentials, see the

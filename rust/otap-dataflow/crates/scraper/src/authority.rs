@@ -23,6 +23,11 @@ pub type AuthorityError = Box<dyn Error + Send + Sync>;
 /// The authoritative ownership and cursor store for one logical source.
 #[async_trait(?Send)]
 pub trait SourceAuthority {
+    /// Runs any independent coordination for this receiver until shutdown.
+    async fn coordinate(&self) -> Result<(), AuthorityError> {
+        std::future::pending().await
+    }
+
     /// Waits until this instance owns the source; dropping the future stops waiting.
     async fn acquire(&self) -> Result<Ownership, AuthorityError>;
 
@@ -36,6 +41,21 @@ pub trait SourceAuthority {
         revision: u64,
         cursor: &Cursor,
     ) -> Result<CheckpointState, AuthorityError>;
+
+    /// Returns whether an exhausted epoch is a finite task rather than a poll cycle.
+    fn finite(&self) -> bool {
+        false
+    }
+
+    /// Completes a finite task after a complete empty page at the ACKed cursor.
+    /// Returning successfully allows the receiver to acquire another epoch.
+    async fn complete(
+        &self,
+        _generation: NonZeroU64,
+        _revision: u64,
+    ) -> Result<(), AuthorityError> {
+        Err("finite source authority did not implement completion".into())
+    }
 
     /// Surrenders the exact generation after source cleanup is confirmed.
     async fn release(&self, generation: NonZeroU64) -> Result<(), AuthorityError>;

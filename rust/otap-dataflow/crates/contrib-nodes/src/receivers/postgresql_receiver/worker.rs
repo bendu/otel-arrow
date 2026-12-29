@@ -994,9 +994,32 @@ impl PostgreSqlAdapter {
             if described.params() != parameter_types {
                 return Err(Error::Metadata);
             }
+            let execution_sql = plan.sql.as_str();
+            #[cfg(feature = "postgresql-leased")]
+            let parameter_types = if self.task_upper.is_some() {
+                if parameter_types != [Type::TIMESTAMPTZ, Type::INT8] {
+                    return Err(Error::Metadata);
+                }
+                [parameter_types.as_slice(), parameter_types.as_slice()].concat()
+            } else {
+                parameter_types
+            };
             if session.statement.is_none() {
+                #[cfg(feature = "postgresql-leased")]
+                let bounded_sql;
+                #[cfg(feature = "postgresql-leased")]
+                let execution_sql = if self.task_upper.is_some() {
+                    bounded_sql = format!(
+                        "{}\nLIMIT {}",
+                        super::planned::BOUNDED_SQL,
+                        self.validated.common.max_rows() + 1
+                    );
+                    bounded_sql.as_str()
+                } else {
+                    execution_sql
+                };
                 let statement = tx
-                    .prepare_typed(&plan.sql, &parameter_types)
+                    .prepare_typed(execution_sql, &parameter_types)
                     .await
                     .map_err(database)?;
                 op.check()?;
@@ -1020,6 +1043,19 @@ impl PostgreSqlAdapter {
                 .validate_cursor(&cursor)
                 .map_err(|_| Error::Value)?;
             let parameters = convert::parameters(&cursor, plan, schema)?;
+            #[cfg(feature = "postgresql-leased")]
+            let (parameters, upper_position) = if let Some(upper) = &self.task_upper {
+                let upper = upper.borrow();
+                let upper = upper.as_ref().ok_or(Error::TaskBound)?;
+                if cursor.compare(upper).map_err(|_| Error::TaskBound)?.is_gt() {
+                    return Err(Error::TaskBound);
+                }
+                let mut parameters = parameters;
+                parameters.extend(convert::parameters(upper, plan, schema)?);
+                (parameters, Some(convert::cursor_position(upper)?))
+            } else {
+                (parameters, None)
+            };
             let parameters: Vec<&(dyn ToSql + Sync)> = parameters
                 .iter()
                 .map(|parameter| parameter.as_ref())
@@ -1077,6 +1113,12 @@ impl PostgreSqlAdapter {
                     }
                     let decoded =
                         convert::row(&native, plan, schema, &mut self.timestamp_cache, raw_limit)?;
+                    #[cfg(feature = "postgresql-leased")]
+                    if let Some(upper) = &upper_position
+                        && upper.strictly_precedes(&decoded.position)?
+                    {
+                        return Err(Error::TaskBound);
+                    }
                     op.check()?;
                     let size = row_heap_bytes(&decoded.row) + size_of::<CursorRow>() as u64;
                     // Fetch sizing is only an estimate. Enforce the byte ceiling

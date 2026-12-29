@@ -12,6 +12,8 @@ mod adapter;
 mod config;
 #[cfg(feature = "postgresql-leased")]
 mod leased;
+#[cfg(feature = "postgresql-leased")]
+mod planned;
 mod query;
 mod value;
 mod worker;
@@ -112,7 +114,12 @@ fn create(
         .and_then(config::PostgreSqlReceiverConfig::validate)
         .map_err(config_error)?;
     #[cfg(feature = "postgresql-leased")]
-    if let Some(config) = &validated.config.leased {
+    if let Some(config) = validated
+        .config
+        .planned
+        .as_ref()
+        .or(validated.config.leased.as_ref())
+    {
         let source_id = validated.config.source_id.clone();
         let authority = leased::Leased::new(
             config,
@@ -126,12 +133,31 @@ fn create(
         let query = validated.common.clone();
         let backoff = validated.config.checkpoint.nack_backoff;
         let failures = validated.config.checkpoint.max_consecutive_failures;
-        let adapter = adapter::PostgreSqlAdapter::new(validated, credentials)
+        let is_planned = validated.config.planned.is_some();
+        if is_planned {
+            planned::check_endpoint(&authority.database, &validated.config.connection).map_err(
+                |error| ConfigError::InvalidUserConfig {
+                    error: error.to_string(),
+                },
+            )?;
+        }
+        let mut adapter = adapter::PostgreSqlAdapter::new(validated, credentials)
             .map_err(|error| config_error(error.into()))?;
+        let authority: Box<dyn otel_arrow_dfe_scraper::SourceAuthority> = if is_planned {
+            let planned = planned::Planned::new(authority, &query.watermark().initial()).map_err(
+                |error| ConfigError::InvalidUserConfig {
+                    error: error.to_string(),
+                },
+            )?;
+            adapter.task_upper = Some(planned.task_upper());
+            Box::new(planned)
+        } else {
+            Box::new(authority)
+        };
         let receiver = DatabaseReceiver::new_distributed(
             adapter,
             query,
-            (source_id, Box::new(authority)),
+            (source_id, authority),
             backoff,
             failures,
             LocalReceiverAdmissionState::from_process_state(&pipeline.memory_pressure_state()),

@@ -1268,6 +1268,28 @@ fn validate(value: &Value) -> super::config::ValidationResult<super::config::Val
     Config::parse(value)?.validate()
 }
 
+/// Scenario: Planned mode is enabled on the qualified fixture, then with both modes or an altered source query.
+/// Guarantees: Only the fixture contract is admitted, and planned and leased-single modes cannot be enabled together.
+#[cfg(feature = "postgresql-leased")]
+#[test]
+fn planned_mode_requires_the_fixture_and_excludes_leased_single() {
+    let mut raw = config(super::planned::FIXTURE_QUERY);
+    raw["watermark"]["timestamp"]["column"] = json!("event_ts");
+    raw["watermark"]["tie_breaker"]["column"] = json!("event_id");
+    raw["planned"] = json!({
+        "namespace": "otel-leased-poc",
+        "lease_name": "leased-demo",
+        "plaintext_coordination_dsn_env": "PROGRESS_DSN"
+    });
+    assert!(validate(&raw).is_ok());
+    let mut conflicting = raw.clone();
+    conflicting["leased"] = raw["planned"].clone();
+    assert!(validate(&conflicting).is_err());
+    raw["query"]["statement"] =
+        json!(super::planned::FIXTURE_QUERY.replace("public.events", "public.other"));
+    assert!(validate(&raw).is_err());
+}
+
 /// Scenario: A PostgreSQL source omits, tunes, or misconfigures its query timeout.
 /// Guarantees: Omission keeps 30s, only whole seconds from 1s to 5m are accepted, and tuning preserves checkpoint identity.
 #[test]
