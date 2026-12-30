@@ -23,9 +23,9 @@ pub(crate) struct PostgreSqlReceiverConfig {
     pub watermark: Watermark,
     pub checkpoint: Checkpoint,
     #[cfg(feature = "postgresql-leased")]
-    pub leased: Option<super::leased::LeasedConfig>,
+    pub progress_store: Option<super::leased::ProgressStoreConfig>,
     #[cfg(feature = "postgresql-leased")]
-    pub planned: Option<super::leased::LeasedConfig>,
+    pub planning: Option<super::planned::PlanningConfig>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -231,17 +231,16 @@ impl PostgreSqlReceiverConfig {
     pub fn validate(mut self) -> ValidationResult<Validated> {
         validate_name(&self.source_id, 128)?;
         #[cfg(feature = "postgresql-leased")]
-        if let Some(planned) = &self.planned {
-            planned.validate()?;
-            if self.leased.is_some()
-                || !super::planned::qualified_query(&self.query.statement, &self.watermark)
-            {
-                return Err(Error::PlannedConfig.into());
-            }
+        if let Some(planning) = &self.planning {
+            planning.validate(
+                self.progress_store.is_some(),
+                &self.query.statement,
+                &self.watermark,
+            )?;
         }
         #[cfg(feature = "postgresql-leased")]
-        if let Some(leased) = &self.leased {
-            leased.validate()?;
+        if let Some(progress_store) = &self.progress_store {
+            progress_store.validate()?;
             if !matches!(self.watermark, Watermark::Composite { .. }) {
                 return Err(Error::Config.into());
             }

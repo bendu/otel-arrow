@@ -11,4 +11,4 @@ note: Add an opt-in PostgreSQL plan-and-execute demo that lets two Kubernetes re
 issues: []
 
 # Optional additional details.
-subtext: The demo advances shared progress only after both slices have completed. Existing PostgreSQL receiver configurations are unchanged.
+subtext: Configure planning bounds and optional membership-based task acquisition. Shared progress advances only after every slice completes. Planning is disabled by default.

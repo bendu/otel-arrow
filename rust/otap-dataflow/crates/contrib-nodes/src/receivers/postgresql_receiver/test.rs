@@ -1276,18 +1276,28 @@ fn planned_mode_requires_the_fixture_and_excludes_leased_single() {
     let mut raw = config(super::planned::FIXTURE_QUERY);
     raw["watermark"]["timestamp"]["column"] = json!("event_ts");
     raw["watermark"]["tie_breaker"]["column"] = json!("event_id");
-    raw["planned"] = json!({
-        "namespace": "otel-leased-poc",
-        "lease_name": "leased-demo",
-        "plaintext_coordination_dsn_env": "PROGRESS_DSN"
+    raw["planning"] = json!({
+        "enabled": true,
+        "interval": "2s",
+        "minimum_tasks": 2,
+        "maximum_tasks": 4,
+        "tasks_per_executor": 2,
+        "upper_bound_lag": "250ms",
+        "strategy": {"type": "even_timestamp"},
+        "plan_store": {"plaintext_coordination_dsn_env": "PROGRESS_DSN"}
     });
     assert!(validate(&raw).is_ok());
     let mut conflicting = raw.clone();
-    conflicting["leased"] = raw["planned"].clone();
+    conflicting["progress_store"] = raw["planning"]["plan_store"].clone();
     assert!(validate(&conflicting).is_err());
+    let mut bad_limits = raw.clone();
+    bad_limits["planning"]["maximum_tasks"] = json!(1);
+    assert!(validate(&bad_limits).is_err());
     raw["query"]["statement"] =
         json!(super::planned::FIXTURE_QUERY.replace("public.events", "public.other"));
     assert!(validate(&raw).is_err());
+    raw["planning"] = json!({"enabled": false});
+    assert!(validate(&raw).is_ok());
 }
 
 /// Scenario: A PostgreSQL source omits, tunes, or misconfigures its query timeout.

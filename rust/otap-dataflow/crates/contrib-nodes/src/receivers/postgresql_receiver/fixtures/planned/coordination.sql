@@ -49,7 +49,7 @@ CREATE TABLE otel_plan.state (
     plan_no bigint,
     high_ts timestamptz,
     high_tie bigint,
-    task_count integer CHECK (task_count IN (1, 2)),
+    task_count integer CHECK (task_count BETWEEN 1 AND 64),
     CHECK ((plan_no IS NULL AND high_ts IS NULL AND high_tie IS NULL AND task_count IS NULL)
         OR (plan_no IS NOT NULL AND high_ts IS NOT NULL AND high_tie IS NOT NULL
             AND task_count IS NOT NULL))
@@ -58,7 +58,7 @@ CREATE TABLE otel_plan.state (
 CREATE TABLE otel_plan.task (
     id text NOT NULL REFERENCES otel_plan.state(id),
     plan_no bigint NOT NULL,
-    slot integer NOT NULL CHECK (slot IN (1, 2)),
+    slot integer NOT NULL CHECK (slot BETWEEN 1 AND 64),
     low_ts timestamptz NOT NULL,
     low_tie bigint NOT NULL,
     high_ts timestamptz NOT NULL,
@@ -70,6 +70,7 @@ CREATE TABLE otel_plan.task (
     generation bigint UNIQUE,
     expires_at timestamptz NOT NULL DEFAULT '-infinity',
     done boolean NOT NULL DEFAULT false,
+    done_at timestamptz,
     PRIMARY KEY (id, plan_no, slot),
     CHECK ((low_ts, low_tie) < (high_ts, high_tie)),
     CHECK ((low_ts, low_tie) <= (cursor_ts, cursor_tie)
@@ -117,7 +118,8 @@ $$;
 -- Only the Kubernetes candidate calls step. The PG row lock, not the
 -- Kubernetes observation, fences lease acquisition, manifest and advancement.
 CREATE FUNCTION otel_plan.step(
-    p_id text, p_fp text, p_holder text, p_initial text, p_initial_tie bigint, p_generation bigint
+    p_id text, p_fp text, p_holder text, p_initial text, p_initial_tie bigint, p_generation bigint,
+    p_tasks integer DEFAULT 2, p_lag_ms bigint DEFAULT 0, p_allow_create boolean DEFAULT true
 )
 RETURNS SETOF bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
@@ -125,11 +127,13 @@ DECLARE
     held otel_lease.source;
     state otel_plan.state;
     hi record;
-    cut timestamptz;
-    cut_previous timestamptz;
-    max_tie constant bigint := 9223372036854775807;
     next_plan bigint;
+    actual_tasks integer;
 BEGIN
+    IF p_tasks IS NULL OR p_tasks NOT BETWEEN 1 AND 64
+        OR p_lag_ms IS NULL OR p_lag_ms NOT BETWEEN 0 AND 86400000 THEN
+        RAISE EXCEPTION 'invalid plan limits' USING ERRCODE = '22023';
+    END IF;
     held := otel_plan.lock_source(p_id, p_fp, p_initial, p_initial_tie);
     IF p_generation IS NULL AND held.expires_at <= clock_timestamp() THEN
         held.generation := held.generation + 1;
@@ -159,6 +163,10 @@ BEGIN
         RETURN NEXT held.generation;
         RETURN;
     END IF;
+    IF NOT p_allow_create THEN
+        RETURN NEXT held.generation;
+        RETURN;
+    END IF;
 
     -- Freeze at most 4096 eligible rows. Later fixture commits can only add
     -- keys beyond the sealed frontier, including when timestamps are tied.
@@ -167,6 +175,7 @@ BEGIN
         FROM public.events e CROSS JOIN otel_plan.frontier f
         WHERE (e.event_ts, e.event_id) > (state.cursor_ts, state.cursor_tie)
           AND (e.event_ts, e.event_id) <= (f.ts, f.tie)
+          AND e.event_ts <= statement_timestamp() - p_lag_ms * interval '1 millisecond'
         ORDER BY e.event_ts, e.event_id LIMIT 4096
     ) AS bounded ORDER BY event_ts DESC, event_id DESC LIMIT 1;
     IF NOT FOUND THEN
@@ -175,30 +184,40 @@ BEGIN
     END IF;
 
     next_plan := held.revision + 1;
-    cut := state.cursor_ts + (hi.event_ts - state.cursor_ts) / 2;
-    IF state.cursor_ts < cut AND cut < hi.event_ts
-        AND (cut - interval '1 microsecond', max_tie) > (state.cursor_ts, state.cursor_tie) THEN
-        -- In PostgreSQL's microsecond domain "(ts,id) <= (cut - 1us, MAX)"
-        -- is exactly "ts < cut"; the next slice includes every tie at cut.
-        cut_previous := cut - interval '1 microsecond';
-        INSERT INTO otel_plan.task(id, plan_no, slot, low_ts, low_tie, high_ts, high_tie, cursor_ts, cursor_tie)
-        VALUES
-            (p_id, next_plan, 1, state.cursor_ts, state.cursor_tie, cut_previous, max_tie,
-             state.cursor_ts, state.cursor_tie),
-            (p_id, next_plan, 2, cut_previous, max_tie, hi.event_ts, hi.event_id, cut_previous, max_tie);
-    ELSE
-        INSERT INTO otel_plan.task(id, plan_no, slot, low_ts, low_tie, high_ts, high_tie, cursor_ts, cursor_tie)
-        VALUES (p_id, next_plan, 1, state.cursor_ts, state.cursor_tie, hi.event_ts, hi.event_id,
-                state.cursor_ts, state.cursor_tie);
-    END IF;
+    -- "(ts,id) <= (cut - 1us, MAX)" is exactly "ts < cut"; the
+    -- next slice includes every tie at cut. Do split math in integer ticks.
+    WITH cuts AS (
+        SELECT DISTINCT state.cursor_ts + interval '1 microsecond' *
+            (floor(extract(epoch FROM (hi.event_ts - state.cursor_ts)) * 1000000 * i / p_tasks) - 1)
+            AS edge
+        FROM generate_series(1, p_tasks - 1) AS i
+    ), endpoints(ts, tie) AS (
+        SELECT state.cursor_ts, state.cursor_tie
+        UNION ALL
+        SELECT edge, 9223372036854775807::bigint FROM cuts
+        WHERE edge >= state.cursor_ts AND edge < hi.event_ts - interval '1 microsecond'
+            AND (edge, 9223372036854775807::bigint) > (state.cursor_ts, state.cursor_tie)
+        UNION ALL
+        SELECT hi.event_ts, hi.event_id
+    ), slices AS (
+        SELECT row_number() OVER ordered AS slot, ts, tie,
+            lead(ts) OVER ordered AS upper_ts, lead(tie) OVER ordered AS upper_tie
+        FROM endpoints WINDOW ordered AS (ORDER BY ts, tie)
+    )
+    INSERT INTO otel_plan.task(id, plan_no, slot, low_ts, low_tie, high_ts, high_tie, cursor_ts, cursor_tie)
+        SELECT p_id, next_plan, slot, ts, tie, upper_ts, upper_tie, ts, tie
+        FROM slices WHERE upper_ts IS NOT NULL;
+    GET DIAGNOSTICS actual_tasks = ROW_COUNT;
     UPDATE otel_plan.state SET plan_no = next_plan, high_ts = hi.event_ts, high_tie = hi.event_id,
-        task_count = CASE WHEN cut_previous IS NULL THEN 1 ELSE 2 END
+        task_count = actual_tasks
     WHERE id = p_id;
     RETURN NEXT held.generation;
 END;
 $$;
 
-CREATE FUNCTION otel_plan.claim(p_id text, p_fp text, p_holder text, p_initial text, p_initial_tie bigint)
+CREATE FUNCTION otel_plan.claim(
+    p_id text, p_fp text, p_holder text, p_initial text, p_initial_tie bigint, p_members integer DEFAULT NULL
+)
 RETURNS TABLE(generation bigint, revision bigint, cursor_ts text, cursor_tie bigint, high_ts text, high_tie bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
@@ -208,6 +227,18 @@ BEGIN
     -- A lost claim response must not let one incarnation hoard both tasks.
     IF EXISTS (SELECT 1 FROM otel_plan.task t WHERE t.id = p_id AND t.holder = p_holder
                AND NOT t.done AND t.expires_at > clock_timestamp()) THEN
+        RETURN;
+    END IF;
+    -- Advisory only: after reaching the fair share, allow a short head start
+    -- for peers. Stale/disabled membership or elapsed grace never blocks work.
+    IF p_members > 1 AND EXISTS (
+        SELECT 1 FROM otel_plan.task t JOIN otel_plan.state s
+             ON t.id = s.id AND t.plan_no = s.plan_no
+        WHERE t.id = p_id AND t.holder = p_holder AND t.done
+        GROUP BY s.task_count
+        HAVING count(*) >= (s.task_count + least(p_members, 64) - 1) / least(p_members, 64)
+            AND max(t.done_at) > clock_timestamp() - interval '2 seconds'
+    ) THEN
         RETURN;
     END IF;
     SELECT t.* INTO picked FROM otel_plan.task t JOIN otel_plan.state s
@@ -261,7 +292,7 @@ RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 BEGIN
     PERFORM 1 FROM otel_plan.task WHERE id = p_id AND generation = p_generation FOR UPDATE;
-    UPDATE otel_plan.task t SET done = true, expires_at = '-infinity'
+    UPDATE otel_plan.task t SET done = true, done_at = clock_timestamp(), expires_at = '-infinity'
     WHERE t.id = p_id AND t.holder = p_holder AND t.generation = p_generation
         AND NOT t.done AND t.expires_at > clock_timestamp() AND t.revision = p_revision
         AND NOT EXISTS (

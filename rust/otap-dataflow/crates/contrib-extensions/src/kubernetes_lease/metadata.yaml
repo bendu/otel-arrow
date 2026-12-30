@@ -1,0 +1,6 @@
+type: kubernetes_lease
+status:
+  class: extension
+  codeowners:
+    active:
+      - gouslu

@@ -143,4 +143,40 @@ BEGIN
         WHERE t.id = src) = 4096;
 END;
 $$;
+
+-- Scenario: An idle refresh, lagged rows, and a changing advisory membership view.
+-- Guarantees: Cadence and lag gate new windows, fan-out is immutable, and advisory
+-- balancing can briefly defer acquisition but cannot prevent fallback claims.
+DO $$
+DECLARE
+    src constant text := 'test-planning-settings';
+    anchor timestamptz := date_trunc('second', statement_timestamp());
+    low_ts timestamptz := anchor - interval '180 seconds';
+    old_ts timestamptz := anchor - interval '120 seconds';
+    low text := otel_plan.ts_text(low_ts);
+    planner bigint;
+    picked record;
+BEGIN
+    PERFORM otel_plan.append_events(old_ts, 4107, 1);
+    PERFORM otel_plan.append_events(anchor - interval '20 seconds', 4108, 1);
+    PERFORM otel_plan.bootstrap(src,low_ts,4106);
+    SELECT * INTO STRICT planner FROM otel_plan.step(src,'fp','planner',low,4106,NULL,4,60000,false);
+    ASSERT (SELECT plan_no IS NULL FROM otel_plan.state WHERE id = src);
+    PERFORM otel_plan.step(src,'fp','planner',low,4106,planner,4,60000,true);
+    ASSERT (SELECT task_count = 4 AND (high_ts, high_tie) = (old_ts, 4107)
+            FROM otel_plan.state WHERE id = src);
+    PERFORM otel_plan.step(src,'fp','planner',low,4106,planner,2,0,true);
+    ASSERT (SELECT task_count = 4 AND high_tie = 4107 FROM otel_plan.state WHERE id = src);
+
+    SELECT * INTO STRICT picked FROM otel_plan.claim(src,'fp','first',low,4106,4);
+    ASSERT otel_plan.finish_task(src,'first',picked.generation,0);
+    UPDATE otel_plan.task SET done_at = 'infinity' WHERE id = src AND holder = 'first';
+    ASSERT NOT EXISTS (SELECT * FROM otel_plan.claim(src,'fp','first',low,4106,4));
+    SELECT * INTO STRICT picked FROM otel_plan.claim(src,'fp','first',low,4106,NULL);
+    ASSERT otel_plan.finish_task(src,'first',picked.generation,0);
+    UPDATE otel_plan.task SET done_at = '-infinity' WHERE id = src AND holder = 'first';
+    SELECT * INTO STRICT picked FROM otel_plan.claim(src,'fp','first',low,4106,4);
+    ASSERT picked.revision = 0;
+END;
+$$;
 ROLLBACK;

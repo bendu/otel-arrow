@@ -3,12 +3,6 @@ kind: ServiceAccount
 metadata:
   name: collector
 ---
-apiVersion: coordination.k8s.io/v1
-kind: Lease
-metadata:
-  name: leased-demo
-spec: {}
----
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -16,8 +10,7 @@ metadata:
 rules:
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    resourceNames: ["leased-demo"]
-    verbs: ["get", "update"]
+    verbs: ["get", "list", "create", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -149,6 +142,18 @@ spec:
             limits:
               cpu: "1"
           env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: PROGRESS_DSN
               valueFrom:
                 secretKeyRef:

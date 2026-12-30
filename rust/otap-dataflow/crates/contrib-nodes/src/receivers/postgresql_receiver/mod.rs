@@ -113,16 +113,70 @@ fn create(
     let validated = config::PostgreSqlReceiverConfig::parse(&node_config.config)
         .and_then(config::PostgreSqlReceiverConfig::validate)
         .map_err(config_error)?;
-    #[cfg(feature = "postgresql-leased")]
-    if let Some(config) = validated
-        .config
-        .planned
-        .as_ref()
-        .or(validated.config.leased.as_ref())
+    #[cfg(not(feature = "postgresql-leased"))]
+    if capabilities
+        .optional_local::<otel_arrow_dfe_engine::capability::lease_provider::LeaseProvider>()
+        .map_err(|error| ConfigError::InvalidUserConfig {
+            error: error.to_string(),
+        })?
+        .is_some()
     {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "PostgreSQL lease_provider requires the postgresql-leased build feature".into(),
+        });
+    }
+    #[cfg(feature = "postgresql-leased")]
+    if let Some((config, provider, planning)) = {
+        use otel_arrow_dfe_engine::capability::lease_provider::LeaseProvider;
+        let provider = capabilities
+            .optional_local::<LeaseProvider>()
+            .map_err(|error| ConfigError::InvalidUserConfig {
+                error: error.to_string(),
+            })?;
+        let planning = validated
+            .config
+            .planning
+            .as_ref()
+            .filter(|config| config.enabled);
+        let store = planning
+            .and_then(planned::PlanningConfig::store)
+            .or(validated.config.progress_store.as_ref());
+        match (store, provider) {
+            (None, None) => None,
+            (Some(config), Some(provider)) => Some((config, provider, planning.cloned())),
+            _ => return Err(ConfigError::InvalidUserConfig {
+                error: "PostgreSQL distributed collection requires lease_provider and a progress_store or planning.plan_store".into(),
+            }),
+        }
+    } {
+        use otel_arrow_dfe_engine::capability::lease_provider::LeaseKey;
         let source_id = validated.config.source_id.clone();
+        let key = LeaseKey::new(
+            pipeline.pipeline_group_id().as_ref(),
+            pipeline.pipeline_id().as_ref(),
+            node.name.as_ref(),
+            &source_id,
+        )
+        .ok_or_else(|| ConfigError::InvalidUserConfig {
+            error: "invalid canonical PostgreSQL lease key".into(),
+        })?;
+        let is_planned = planning.is_some();
+        let key = if is_planned {
+            key.subordinate("planner", "v1")
+                .ok_or_else(|| ConfigError::InvalidUserConfig {
+                    error: "invalid PostgreSQL planner lease key".into(),
+                })?
+        } else {
+            key
+        };
+        let registration = provider.register(key, !is_planned).map_err(|error| {
+            ConfigError::InvalidUserConfig {
+                error: error.to_string(),
+            }
+        })?;
         let authority = leased::Leased::new(
             config,
+            registration,
             source_id.clone(),
             validated.fingerprint.clone(),
             &validated.logical_source_id,
@@ -133,7 +187,6 @@ fn create(
         let query = validated.common.clone();
         let backoff = validated.config.checkpoint.nack_backoff;
         let failures = validated.config.checkpoint.max_consecutive_failures;
-        let is_planned = validated.config.planned.is_some();
         if is_planned {
             planned::check_endpoint(&authority.database, &validated.config.connection).map_err(
                 |error| ConfigError::InvalidUserConfig {
@@ -143,12 +196,13 @@ fn create(
         }
         let mut adapter = adapter::PostgreSqlAdapter::new(validated, credentials)
             .map_err(|error| config_error(error.into()))?;
-        let authority: Box<dyn otel_arrow_dfe_scraper::SourceAuthority> = if is_planned {
-            let planned = planned::Planned::new(authority, &query.watermark().initial()).map_err(
-                |error| ConfigError::InvalidUserConfig {
+        let authority: Box<dyn otel_arrow_dfe_scraper::SourceAuthority> = if let Some(planning) =
+            planning
+        {
+            let planned = planned::Planned::new(authority, &query.watermark().initial(), planning)
+                .map_err(|error| ConfigError::InvalidUserConfig {
                     error: error.to_string(),
-                },
-            )?;
+                })?;
             adapter.task_upper = Some(planned.task_upper());
             Box::new(planned)
         } else {

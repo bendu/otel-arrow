@@ -226,6 +226,10 @@ impl DriverAdapter for FakeAdapter {
         DatabaseSystem::Oracle
     }
 
+    fn resume_after_shutdown(&mut self) -> bool {
+        self.shutdown_joined.replace(false)
+    }
+
     fn begin_operation(&mut self) -> Result<Self::Cancellation, Self::Error> {
         Ok(TestCancellation {
             cancelled: Rc::new(Cell::new(false)),
@@ -891,16 +895,20 @@ type CommitAttempt = (NonZeroU64, u64, Cursor);
 struct TestAuthority {
     committed: Rc<RefCell<Vec<CommitAttempt>>>,
     shutdown_joined: Rc<Cell<bool>>,
-    released: Rc<Cell<bool>>,
     completed: Option<Rc<Cell<bool>>>,
+    released: Rc<RefCell<Vec<u64>>>,
+    generation: Cell<u64>,
+    reject_first_write: bool,
 }
 
 #[async_trait(?Send)]
 impl SourceAuthority for TestAuthority {
     async fn acquire(&self) -> Result<Ownership, AuthorityError> {
         let next = self.completed.as_ref().is_some_and(|done| done.get());
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
         Ok(Ownership {
-            generation: NonZeroU64::new(if next { 8 } else { 7 }).unwrap(),
+            generation: NonZeroU64::new(generation).unwrap(),
             cutoff: Instant::now() + Duration::from_secs(60),
             checkpoint: Some(CheckpointState {
                 revision: if next { 0 } else { 3 },
@@ -922,6 +930,9 @@ impl SourceAuthority for TestAuthority {
         self.committed
             .borrow_mut()
             .push((generation, revision, cursor.clone()));
+        if self.reject_first_write && generation.get() == 7 {
+            return Err(Box::new(AuthorityExpired));
+        }
         Ok(CheckpointState {
             revision: revision + 1,
             cursor: cursor.clone(),
@@ -940,9 +951,9 @@ impl SourceAuthority for TestAuthority {
     }
 
     async fn release(&self, generation: NonZeroU64) -> Result<(), AuthorityError> {
-        assert_eq!(generation.get(), if self.finite() { 8 } else { 7 });
+        assert_eq!(generation.get(), self.generation.get());
         assert!(self.shutdown_joined.get());
-        self.released.set(true);
+        self.released.borrow_mut().push(generation.get());
         Ok(())
     }
 }
@@ -951,6 +962,17 @@ impl SourceAuthority for TestAuthority {
 /// Guarantees: Only the matching generation commits at the loaded revision, and cleanup precedes release.
 #[test]
 fn distributed_feedback_commits_only_the_acquired_generation() {
+    distributed_feedback_sequence(false);
+}
+
+/// Scenario: The first generation loses authority while trying to checkpoint a matching ACK.
+/// Guarantees: Both epochs clean up before releasing, and the new generation replays from the durable cursor.
+#[test]
+fn distributed_feedback_replays_under_a_new_generation_after_fence_loss() {
+    distributed_feedback_sequence(true);
+}
+
+fn distributed_feedback_sequence(reject_first_write: bool) {
     let directory = tempfile::tempdir_in(".").expect("checkpoint test directory");
     let checkpoint = CheckpointConfig {
         directory: directory.path().to_string_lossy().into_owned(),
@@ -972,7 +994,7 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
     let _probe_guard = SourceLease::acquire(store.lease_key()).unwrap();
     let committed = Rc::new(RefCell::new(Vec::new()));
     let shutdown_joined = Rc::new(Cell::new(false));
-    let released = Rc::new(Cell::new(false));
+    let released = Rc::new(RefCell::new(Vec::new()));
     let receiver = DatabaseReceiver::new_distributed(
         FakeAdapter {
             shutdown_joined: Rc::clone(&shutdown_joined),
@@ -986,6 +1008,8 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
                 shutdown_joined,
                 released: Rc::clone(&released),
                 completed: None,
+                generation: Cell::new(6),
+                reject_first_write,
             }),
         ),
         checkpoint.nack_backoff,
@@ -1005,7 +1029,7 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
     runtime
         .set_receiver(wrapper)
         .run_test(|_| async {})
-        .run_validation_concurrent(|mut ctx| async move {
+        .run_validation_concurrent(move |mut ctx| async move {
             let pdata = ctx
                 .recv()
                 .await
@@ -1020,6 +1044,13 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
             ctx.send_control_msg(NodeControlMsg::Ack(ack))
                 .await
                 .unwrap();
+            if reject_first_write {
+                let pdata = ctx.recv().await.expect("fresh epoch replays the page");
+                let (_, ack) = next_ack(AckMsg::new(pdata)).expect("ACK subscription frame");
+                ctx.send_control_msg(NodeControlMsg::Ack(ack))
+                    .await
+                    .unwrap();
+            }
             ctx.send_control_msg(NodeControlMsg::Shutdown {
                 deadline: Instant::now() + Duration::from_secs(3),
                 reason: "matched ACK committed".into(),
@@ -1028,11 +1059,14 @@ fn distributed_feedback_commits_only_the_acquired_generation() {
             .unwrap();
         });
     let commits = committed.borrow();
-    assert_eq!(commits.len(), 1);
-    assert_eq!(commits[0].0.get(), 7);
-    assert_eq!(commits[0].1, 3);
-    assert_eq!(commits[0].2.as_composite().unwrap().tie_breaker, 41);
-    assert!(released.get());
+    let generations: &[u64] = if reject_first_write { &[7, 8] } else { &[7] };
+    assert_eq!(commits.len(), generations.len());
+    for ((generation, revision, cursor), expected) in commits.iter().zip(generations) {
+        assert_eq!(generation.get(), *expected);
+        assert_eq!(*revision, 3);
+        assert_eq!(cursor.as_composite().unwrap().tie_breaker, 41);
+    }
+    assert_eq!(released.borrow().as_slice(), generations);
     assert!(store.read().unwrap().is_none());
 }
 
@@ -1060,7 +1094,7 @@ fn finite_task_requires_ack_and_exhaustion_before_next_generation() {
     let committed = Rc::new(RefCell::new(Vec::new()));
     let fetched = Rc::new(RefCell::new(Vec::new()));
     let completed = Rc::new(Cell::new(false));
-    let released = Rc::new(Cell::new(false));
+    let released = Rc::new(RefCell::new(Vec::new()));
     let shutdown_joined = Rc::new(Cell::new(false));
     let receiver = DatabaseReceiver::new_distributed(
         BacklogAdapter {
@@ -1081,6 +1115,8 @@ fn finite_task_requires_ack_and_exhaustion_before_next_generation() {
                 shutdown_joined,
                 released: Rc::clone(&released),
                 completed: Some(Rc::clone(&completed)),
+                generation: Cell::new(6),
+                reject_first_write: false,
             }),
         ),
         checkpoint.nack_backoff,
@@ -1134,7 +1170,7 @@ fn finite_task_requires_ack_and_exhaustion_before_next_generation() {
     assert_eq!((commits[0].0.get(), commits[0].1), (7, 3));
     assert_eq!((commits[1].0.get(), commits[1].1), (8, 0));
     assert_eq!(commits[1].2.as_composite().unwrap().tie_breaker, 40);
-    assert!(released.get());
+    assert_eq!(*released.borrow(), [7, 8]);
 }
 
 fn snapshot_counter(snapshot: &MetricSetSnapshot, name: &str) -> u64 {
@@ -4157,6 +4193,10 @@ impl DriverAdapter for BacklogAdapter {
 
     fn system(&self) -> DatabaseSystem {
         self.inner.system()
+    }
+
+    fn resume_after_shutdown(&mut self) -> bool {
+        self.inner.resume_after_shutdown()
     }
 
     fn begin_operation(&mut self) -> Result<Self::Cancellation, Self::Error> {

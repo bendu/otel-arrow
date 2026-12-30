@@ -33,13 +33,29 @@ case "${1:-}" in
         fi
         tmp=$(mktemp -d)
         trap 'rm -f -- "$tmp/collector.yaml"; rmdir -- "$tmp"' EXIT
-        sed -e "s/^              leased:$/              $mode:/" \
-            -e 's/max_rows_per_poll: 4$/max_rows_per_poll: 128/' \
+        sed -e 's/max_rows_per_poll: 4$/max_rows_per_poll: 128/' \
             -e 's/fetch_size_rows: 4$/fetch_size_rows: 128/' \
             -e 's/max_batch_bytes: 64 KiB$/max_batch_bytes: 1 MiB/' \
             -e 's/max_pages: 128$/max_pages: 1024/' \
             -e 's/max_duration: 30s$/max_duration: 5m/' \
-            ../leased/collector.yaml > "$tmp/collector.yaml"
+            ../leased/collector.yaml | awk -v mode="$mode" '
+                mode == "planned" && /^              progress_store:$/ {
+                    print "              planning:"
+                    print "                enabled: true"
+                    print "                interval: 2s"
+                    print "                minimum_tasks: 2"
+                    print "                maximum_tasks: 4"
+                    print "                tasks_per_executor: 2"
+                    print "                upper_bound_lag: 30s"
+                    print "                strategy: {type: even_timestamp}"
+                    print "                balance_acquisition: true"
+                    print "                plan_store:"
+                    getline
+                    print "  " $0
+                    next
+                }
+                { print }
+            ' > "$tmp/collector.yaml"
         k create namespace "$ns"
         k label namespace "$ns" otel-plan-demo=true
         admin=$(openssl rand -hex 16)

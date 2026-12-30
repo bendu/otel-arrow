@@ -24,8 +24,8 @@ GRANT SELECT ON public.events TO leased_reader;
     SELECT otel_plan.bootstrap('leased-demo', '2025-12-31T23:59:59Z', 0);
     GRANT USAGE ON SCHEMA otel_plan TO leased_progress;
     GRANT EXECUTE ON FUNCTION
-        otel_plan.step(text, text, text, text, bigint, bigint),
-        otel_plan.claim(text, text, text, text, bigint),
+        otel_plan.step(text, text, text, text, bigint, bigint, integer, bigint, boolean),
+        otel_plan.claim(text, text, text, text, bigint, integer),
         otel_plan.renew_task(text, text, bigint),
         otel_plan.ack_task(text, text, bigint, bigint, text, bigint),
         otel_plan.finish_task(text, text, bigint, bigint),

@@ -3418,6 +3418,31 @@ events:
         - crates/contrib-nodes/src/receivers/postgresql_receiver/planned.rs
         availability:
         - feature = "postgresql" && feature = "postgresql-leased"
+- name: postgresql.planner_acquired
+  brief: The PostgreSQL planner acquired a new authoritative generation.
+  stability: development
+  requirement_level: recommended
+  attributes:
+  - ref: ownership_generation
+    requirement_level: required
+  - ref: source_id
+    requirement_level: required
+  entity_associations:
+  - otap.engine
+  annotations:
+    otap_dataflow:
+      scope_entities:
+      - otap.node
+      - otap.node.custom
+      wire:
+        scope_names:
+        - otel.receiver.postgresql
+        severity_levels:
+        - info
+        sources:
+        - crates/contrib-nodes/src/receivers/postgresql_receiver/planned.rs
+        availability:
+        - feature = "postgresql" && feature = "postgresql-leased"
 - name: sql_server.certificate_verification_disabled
   brief: Emitted by OTAP Dataflow as `sql_server.certificate_verification_disabled`.
   stability: development

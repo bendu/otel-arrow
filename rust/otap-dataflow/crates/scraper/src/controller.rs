@@ -254,11 +254,6 @@ enum Progress {
     Distributed(String, Box<dyn SourceAuthority>),
 }
 
-enum EpochExit {
-    Stopped(TerminalState),
-    Exhausted { revision: u64 },
-}
-
 impl<A> DatabaseReceiver<A>
 where
     A: DriverAdapter,
@@ -322,6 +317,10 @@ struct AuthorityLost(#[source] AuthorityError);
 #[error("distributed source ownership reached its local cutoff")]
 struct AuthorityExpired;
 
+#[derive(Debug, thiserror::Error)]
+#[error("distributed source handoff completed or timed out")]
+struct AuthorityHandoff;
+
 fn check_cutoff(cutoff: &Cell<Option<Instant>>) -> Result<(), AuthorityExpired> {
     if cutoff
         .get()
@@ -336,13 +335,22 @@ async fn maintain_authority(
     authority: &dyn SourceAuthority,
     generation: NonZeroU64,
     cutoff: &Cell<Option<Instant>>,
+    handoff: &Cell<Option<Instant>>,
+    changed: &tokio::sync::Notify,
 ) -> AuthorityLost {
-    while let Some(deadline) = cutoff.get() {
+    while let Some(valid_until) = cutoff.get() {
+        let deadline = handoff
+            .get()
+            .map_or(valid_until, |end| valid_until.min(end));
         if Instant::now() >= deadline {
             break;
         }
         // Leave most of the confirmation window for requests and scheduling stalls.
-        let delay = deadline.saturating_duration_since(Instant::now()) / 4;
+        let delay = valid_until.saturating_duration_since(Instant::now()) / 4;
+        let delay = authority
+            .renew_interval()
+            .map_or(delay, |interval| interval.min(delay));
+        let delay = delay.min(deadline.saturating_duration_since(Instant::now()));
         tokio::time::sleep(delay).await;
         if Instant::now() >= deadline {
             break;
@@ -350,12 +358,22 @@ async fn maintain_authority(
         match tokio::time::timeout_at(deadline.into(), authority.renew(generation)).await {
             Ok(Ok(next)) if Instant::now() < deadline && Instant::now() < next => {
                 cutoff.set(Some(next));
+                if handoff.get().is_none()
+                    && let Some(end) = authority.handoff_deadline()
+                {
+                    handoff.set(Some(end));
+                    changed.notify_one();
+                }
             }
             Ok(Err(error)) => return AuthorityLost(error),
             _ => break,
         }
     }
-    AuthorityLost(Box::new(AuthorityExpired))
+    if handoff.get().is_some_and(|until| Instant::now() >= until) {
+        AuthorityLost(Box::new(AuthorityHandoff))
+    } else {
+        AuthorityLost(Box::new(AuthorityExpired))
+    }
 }
 
 /// Encoded delivery and scheduling state share the candidate's lifetime.
@@ -693,14 +711,27 @@ where
             output_stalled: Cell::new(false),
         };
         let stopping = StopState::default();
-        let mut worker = None;
-        let mut epoch = None;
-        let cutoff = Cell::new(None);
-        // All normal and error exits confirm both workers stopped before releasing
-        // ownership, including spawn/read failures. Drop quarantines the lease.
-        let execute = async {
-            let mut telemetry_timer = None;
-            loop {
+        let mut telemetry_started = false;
+        let coordinate = async {
+            match source {
+                Progress::Distributed(_, authority) => authority.coordinate().await,
+                Progress::Local(_) => std::future::pending().await,
+            }
+        };
+        tokio::pin!(coordinate);
+        loop {
+            lease.cleanup_joined.set(false);
+            admission.cycle_interrupted.set(false);
+            admission.output_stalled.set(false);
+            let mut worker = None;
+            let mut epoch = None;
+            let cutoff = Cell::new(None);
+            let handoff = Cell::new(None);
+            let changed = tokio::sync::Notify::new();
+            let retry_epoch = Cell::new(false);
+            // All normal and error exits confirm both workers stopped before releasing
+            // ownership, including spawn/read failures. Drop quarantines the lease.
+            let execute = async {
                 let (generation, loaded, authority) = match source {
                     Progress::Local(binding) => {
                         worker = Some(ScraperWorker::new().map_err(|error| {
@@ -771,10 +802,14 @@ where
                 let worker = worker.as_ref().expect("scraper worker initialized");
                 let ensure_authority = || {
                     check_cutoff(&cutoff).map_err(|error| {
+                        retry_epoch.set(true);
                         receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
                     })
                 };
-                let finite = authority.is_some_and(|(authority, _)| authority.finite());
+                let finish_handoff = || {
+                    retry_epoch.set(true);
+                    receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityHandoff)
+                };
                 let run = async {
                     ensure_authority()?;
                     // Poll timers and cycle budgets share Tokio's monotonic clock. Native
@@ -793,15 +828,14 @@ where
                         .map_err(|error| {
                             receiver_error(&effect_handler, ReceiverErrorKind::Configuration, error)
                         })?;
-                    if telemetry_timer.is_none() {
-                        if let Some(metrics) = metrics.as_mut() {
-                            metrics.record_lifecycle(DatabaseLifecycle::Start);
-                        }
-                        telemetry_timer = Some(
-                            effect_handler
-                                .start_periodic_telemetry(Duration::from_secs(1))
-                                .await?,
-                        );
+                    if let Some(metrics) = metrics.as_mut() {
+                        metrics.record_lifecycle(DatabaseLifecycle::Start);
+                    }
+                    if !telemetry_started {
+                        let _telemetry_timer = effect_handler
+                            .start_periodic_telemetry(Duration::from_secs(1))
+                            .await?;
+                        telemetry_started = true;
                     }
                     otel_info!(
                         "database_receiver.start",
@@ -829,7 +863,7 @@ where
                     {
                         OperationOutcome::Completed(columns) => columns,
                         OperationOutcome::Stopped(stop) => {
-                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                            return Ok(stopped_state(stop, &mut metrics));
                         }
                     };
                     let mut encoder = OtlpPageEncoder::new(
@@ -856,7 +890,7 @@ where
                                 )
                             )
                         {
-                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                            return Ok(stopped_state(stop, &mut metrics));
                         }
                         if let Some(metrics) = metrics.as_mut() {
                             metrics
@@ -879,10 +913,15 @@ where
                             query.interval(),
                             tokio::time::Instant::now().into_std(),
                         );
-                        let can_poll = state.can_fetch_or_replay(pressure_paused);
+                        if handoff.get().is_some() && state.pending_id().is_none() {
+                            return Err(finish_handoff());
+                        }
+                        let can_poll =
+                            handoff.get().is_none() && state.can_fetch_or_replay(pressure_paused);
                         tokio::select! {
                             biased;
 
+                            () = changed.notified(), if authority.is_some() => { continue; }
                             control = async {
                                 match deferred_feedback.take() {
                                     Some(control) => Ok(control),
@@ -920,6 +959,8 @@ where
                                                 metrics.record_checkpoint(if write.is_ok() { Outcome::Success } else { Outcome::Failure });
                                             }
                                             CommitOutcome::Committed(write.map_err(|error| {
+                                                retry_epoch.set(true);
+                                                otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
                                                 receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
                                             })?)
                                         }
@@ -945,7 +986,7 @@ where
                                         let committed = match committed {
                                             CommitOutcome::Committed(committed) => committed,
                                             CommitOutcome::Stopped(stop) => {
-                                                return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                return Ok(stopped_state(stop, &mut metrics));
                                             }
                                         };
                                         // In-memory state advances only after the durable write.
@@ -968,7 +1009,7 @@ where
                                             admission.output_stalled.replace(false),
                                         );
                                         if let Some(stop) = stopping.request.get() {
-                                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                            return Ok(stopped_state(stop, &mut metrics));
                                         }
                                     }
                                     NodeControlMsg::Nack(nack) => {
@@ -992,7 +1033,7 @@ where
                                         // Count saved pre-drain feedback without scheduling
                                         // replay or entering permanent-rejection recovery.
                                         if let Some(stop) = stopping.request.get() {
-                                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                            return Ok(stopped_state(stop, &mut metrics));
                                         }
                                         if nack.permanent || state.rejection.is_some() {
                                             let delay = state.reject(
@@ -1023,7 +1064,7 @@ where
                                                 }
                                             }
                                             if let Some(stop) = stopping.request.get() {
-                                                return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                return Ok(stopped_state(stop, &mut metrics));
                                             }
                                             continue;
                                         }
@@ -1041,7 +1082,7 @@ where
                                                 message = "Database receiver will replay retained encoded bytes without querying"
                                             );
                                             if let Some(stop) = stopping.request.get() {
-                                                return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                return Ok(stopped_state(stop, &mut metrics));
                                             }
                                         }
                                     }
@@ -1058,11 +1099,11 @@ where
                                         // Downstream shutdown (and its flush) may require us to
                                         // report drained first. Do not spend the stop budget on
                                         // feedback that cannot arrive until after cleanup.
-                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                        return Ok(stopped_state(stop, &mut metrics));
                                     }
                                     NodeControlMsg::Shutdown { deadline, .. } => {
                                         let stop = stopping.record(StopRequest::Shutdown(deadline), Instant::now());
-                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                        return Ok(stopped_state(stop, &mut metrics));
                                     }
                                     _ => {}
                                 }
@@ -1089,9 +1130,12 @@ where
                                                 &admission, &stopping,
                                             ).await?
                                         {
-                                            return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                            return Ok(stopped_state(stop, &mut metrics));
                                         }
                                         ensure_authority()?;
+                                        if handoff.get().is_some() {
+                                            return Err(finish_handoff());
+                                        }
                                         let collection = metrics.as_mut().map(DatabaseReceiverMetrics::begin_collection);
                                         let on_failure = || {
                                             if let Some(collection) = &collection {
@@ -1110,7 +1154,7 @@ where
                                             ).await? {
                                                 OperationOutcome::Completed(result) => result,
                                                 OperationOutcome::Stopped(stop) => {
-                                                    return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                    return Ok(stopped_state(stop, &mut metrics));
                                                 }
                                             },
                                             Err(error) => Err(error),
@@ -1149,21 +1193,28 @@ where
                                                 ).await? {
                                                     OperationOutcome::Completed(_) => {}
                                                     OperationOutcome::Stopped(stop) => {
-                                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                                        return Ok(stopped_state(stop, &mut metrics));
                                                     }
                                                 }
                                             }
                                         }
                                     };
-                                    // This probe starts at the durable cursor with no retained
-                                    // page; a nonempty page, even a complete one, still needs ACK.
-                                    if finite && page.is_empty()
+                                    // Only an exhausted probe at the durable cursor, with no
+                                    // page pending, can complete a finite task.
+                                    if let Some((authority, generation)) = authority
+                                        && authority.finite()
+                                        && page.is_empty()
                                         && page.completion == crate::database::QueryCompletion::Complete
                                     {
+                                        ensure_authority()?;
+                                        retry_epoch.set(true);
+                                        authority.complete(generation, state.revision).await.map_err(|error| {
+                                            receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
+                                        })?;
                                         if let Some(metrics) = metrics.as_mut() {
                                             metrics.collection_succeeded();
                                         }
-                                        return Ok(EpochExit::Exhausted { revision: state.revision });
+                                        return Ok(TerminalState::default());
                                     }
                                     let observed_time = observed_time_unix_nano().map_err(|error| {
                                         receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
@@ -1185,7 +1236,7 @@ where
                                         encoding, NonInterruptible, &mut ctrl_msg_recv, &mut metrics, &lease.abandoned, &admission, &stopping,
                                     ).await? {
                                         OperationOutcome::Completed(result) => result,
-                                        OperationOutcome::Stopped(stop) => return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics))),
+                                        OperationOutcome::Stopped(stop) => return Ok(stopped_state(stop, &mut metrics)),
                                     }.map_err(|error| receiver_error(
                                         &effect_handler, ReceiverErrorKind::Other, error,
                                     ))?;
@@ -1250,6 +1301,9 @@ where
                                 }
 
                                 ensure_authority()?;
+                                if handoff.get().is_some() {
+                                    return Err(finish_handoff());
+                                }
                                 let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
                                 // The pristine context never receives a subscription. Cloning
                                 // pdata shares its immutable Bytes allocation, not row/encoding work.
@@ -1279,7 +1333,7 @@ where
                                 {
                                     SendOutcome::Sent => {}
                                     SendOutcome::Stopped(stop) => {
-                                        return Ok(EpochExit::Stopped(stopped_state(stop, &mut metrics)));
+                                        return Ok(stopped_state(stop, &mut metrics));
                                     }
                                 }
                                 // Record only after delivery is confirmed by send success
@@ -1302,138 +1356,134 @@ where
                         }
                     }
                 };
-                let outcome = match authority {
+                match authority {
                     Some((authority, generation)) => tokio::select! {
                         biased;
-                        error = maintain_authority(authority, generation, &cutoff) => {
+                        error = maintain_authority(authority, generation, &cutoff, &handoff, &changed) => {
+                            retry_epoch.set(true);
                             otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
                             Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, error))
                         }
                         result = run => result,
                     },
                     None => run.await,
-                }?;
-                let revision = match outcome {
-                    EpochExit::Stopped(terminal) => return Ok(terminal),
-                    EpochExit::Exhausted { revision } => revision,
-                };
-                let (authority, generation) = authority.expect("finite distributed epoch acquired");
-                ensure_authority()?;
-                authority
-                    .complete(generation, revision)
-                    .await
-                    .map_err(|error| {
-                        receiver_error(
-                            &effect_handler,
-                            ReceiverErrorKind::Other,
-                            AuthorityLost(error),
-                        )
-                    })?;
-                epoch = None;
-                cutoff.set(None);
-            }
-        };
-        let result = match source {
-            Progress::Distributed(_, authority) => tokio::select! {
+                }
+            };
+            let result = tokio::select! {
                 biased;
                 result = execute => result,
-                result = authority.coordinate() => {
+                result = &mut coordinate => {
                     let error = result.err().unwrap_or_else(|| "source coordination stopped unexpectedly".into());
                     Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error)))
                 }
-            },
-            Progress::Local(_) => execute.await,
-        };
-        if let Some(metrics) = metrics.as_mut() {
-            metrics.collection_failed();
-        }
-        let cleanup_deadline = worker_stop_deadline(stopping.request.get().map_or_else(
-            || Instant::now() + WORKER_STOP_TIMEOUT,
-            StopRequest::deadline,
-        ));
-        let cleanup_result = async {
-            // Both cleanup paths get the same budget and are polled even when it
-            // has expired. Never block this core on a std::thread::JoinHandle.
-            let (adapter_stopped, scraper_stopped) = tokio::join!(
-                tokio::time::timeout_at(cleanup_deadline.into(), adapter.shutdown()),
-                async {
-                    match worker {
-                        Some(worker) => worker.stop(cleanup_deadline).await,
-                        None => Ok(()),
+            };
+            if let Some(metrics) = metrics.as_mut() {
+                metrics.collection_failed();
+            }
+            let cleanup_deadline = worker_stop_deadline(stopping.request.get().map_or_else(
+                || Instant::now() + WORKER_STOP_TIMEOUT,
+                StopRequest::deadline,
+            ));
+            let cleanup_result = async {
+                // Both cleanup paths get the same budget and are polled even when it
+                // has expired. Never block this core on a std::thread::JoinHandle.
+                let (adapter_stopped, scraper_stopped) = tokio::join!(
+                    tokio::time::timeout_at(cleanup_deadline.into(), adapter.shutdown()),
+                    async {
+                        match worker {
+                            Some(worker) => worker.stop(cleanup_deadline).await,
+                            None => Ok(()),
+                        }
+                    }
+                );
+                if matches!(&adapter_stopped, Ok(Ok(()))) && scraper_stopped.is_ok() {
+                    // Confirmed cleanup supersedes provisional abandonment from an earlier wait.
+                    lease.abandoned.set(false);
+                    lease.cleanup_joined.set(true);
+                } else {
+                    lease.abandoned.set(true);
+                }
+                if let Ok(Err(error)) = adapter_stopped {
+                    return Err(receiver_error(
+                        &effect_handler,
+                        A::classify_error(&error),
+                        AdapterCleanupError(error),
+                    ));
+                }
+                if let Err(error) = scraper_stopped {
+                    return Err(receiver_error(
+                        &effect_handler,
+                        ReceiverErrorKind::Shutdown,
+                        error,
+                    ));
+                }
+                if lease.abandoned.get() {
+                    return Err(receiver_error(
+                        &effect_handler,
+                        ReceiverErrorKind::Shutdown,
+                        WorkerStopDeadline,
+                    ));
+                }
+                if let (Progress::Distributed(_, authority), Some(generation)) = (source, epoch) {
+                    match tokio::time::timeout_at(
+                        cleanup_deadline.into(),
+                        authority.release(generation),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            otel_warn!("database_receiver.release_failed", error = %error)
+                        }
+                        Err(error) => {
+                            otel_warn!("database_receiver.release_timed_out", error = %error)
+                        }
                     }
                 }
-            );
-            if matches!(&adapter_stopped, Ok(Ok(()))) && scraper_stopped.is_ok() {
-                // Confirmed cleanup supersedes provisional abandonment from an earlier wait.
-                lease.abandoned.set(false);
-                lease.cleanup_joined.set(true);
-            } else {
-                lease.abandoned.set(true);
-            }
-            if let Ok(Err(error)) = adapter_stopped {
-                return Err(receiver_error(
-                    &effect_handler,
-                    A::classify_error(&error),
-                    AdapterCleanupError(error),
-                ));
-            }
-            if let Err(error) = scraper_stopped {
-                return Err(receiver_error(
-                    &effect_handler,
-                    ReceiverErrorKind::Shutdown,
-                    error,
-                ));
-            }
-            if lease.abandoned.get() {
-                return Err(receiver_error(
-                    &effect_handler,
-                    ReceiverErrorKind::Shutdown,
-                    WorkerStopDeadline,
-                ));
-            }
-            if let (Progress::Distributed(_, authority), Some(generation)) = (source, epoch) {
-                match tokio::time::timeout_at(
-                    cleanup_deadline.into(),
-                    authority.release(generation),
-                )
-                .await
+                // Notification can itself wait on the runtime control channel. Complete
+                // cleanup first so a blocked notification cannot consume its reservation.
+                if result.is_ok()
+                    && let Some(StopRequest::Drain(deadline)) = stopping.request.get()
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        otel_warn!("database_receiver.release_failed", error = %error)
-                    }
-                    Err(error) => otel_warn!("database_receiver.release_timed_out", error = %error),
-                }
-            }
-            // Notification can itself wait on the runtime control channel. Complete
-            // cleanup first so a blocked notification cannot consume its reservation.
-            if result.is_ok()
-                && let Some(StopRequest::Drain(deadline)) = stopping.request.get()
-            {
-                tokio::time::timeout_at(deadline.into(), effect_handler.notify_receiver_drained())
+                    tokio::time::timeout_at(
+                        deadline.into(),
+                        effect_handler.notify_receiver_drained(),
+                    )
                     .await
                     .map_err(|error| {
                         receiver_error(&effect_handler, ReceiverErrorKind::Shutdown, error)
                     })??;
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
-        let (terminal, result) = receiver_terminal_state(result, &stopping, &mut metrics, || {
-            effect_handler.terminal_metrics_deadline()
-        });
-        let result = cleanup_result.and(result);
-        if let Err(error) = result {
-            if let Err(report_error) = effect_handler.report_terminal_metrics(terminal).await {
-                otel_warn!(
-                    "database_receiver.terminal_metrics_failed",
-                    source_id = source_id.as_str(),
-                    error = %report_error
-                );
+            .await;
+            if cleanup_result.is_ok()
+                && retry_epoch.get()
+                && stopping.request.get().is_none()
+                && adapter.resume_after_shutdown()
+            {
+                if let Some(metrics) = metrics.as_mut() {
+                    metrics.operational.retained_bytes.set(0);
+                }
+                continue;
             }
-            return Err(error);
+            let (terminal, result) =
+                receiver_terminal_state(result, &stopping, &mut metrics, || {
+                    effect_handler.terminal_metrics_deadline()
+                });
+            let result = cleanup_result.and(result);
+            if let Err(error) = result {
+                if let Err(report_error) = effect_handler.report_terminal_metrics(terminal).await {
+                    otel_warn!(
+                        "database_receiver.terminal_metrics_failed",
+                        source_id = source_id.as_str(),
+                        error = %report_error
+                    );
+                }
+                return Err(error);
+            }
+            return Ok(terminal);
         }
-        Ok(terminal)
     }
 }
 

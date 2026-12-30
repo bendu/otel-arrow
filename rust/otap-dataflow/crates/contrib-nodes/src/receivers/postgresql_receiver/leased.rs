@@ -1,11 +1,12 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Experimental in-cluster election. PostgreSQL, not the Lease object, fences progress.
+//! PostgreSQL fencing behind a provider-neutral candidate registration.
 
 use async_trait::async_trait;
-use k8s_openapi::api::coordination::v1::Lease;
-use kube::{Api, Client, api::PostParams};
+use otel_arrow_dfe_engine::capability::lease_provider::{
+    LeaseGuard, LeaseRegistration, LeaseState, LeaseUnavailable,
+};
 use otel_arrow_dfe_scraper::{
     AuthorityError, CheckpointState, Ownership, SourceAuthority,
     database::{Cursor, LogicalSourceId},
@@ -13,17 +14,15 @@ use otel_arrow_dfe_scraper::{
 use otel_arrow_dfe_telemetry::otel_warn;
 use serde::Deserialize;
 use std::{
+    cell::{Cell, RefCell},
     collections::HashSet,
     num::NonZeroU64,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::OnceCell;
 use tokio_postgres::{NoTls, Row, config::SslMode, types::ToSql};
 
 const REQUEST: Duration = Duration::from_secs(2);
-pub(super) const RETRY: Duration = Duration::from_secs(1);
-const ELECTION_TTL: Duration = Duration::from_secs(8);
 // The SQL protocol grants 12s using database time. Measure 9s from before
 // the request so waiting for the lock and transport cannot extend authority.
 pub(super) const LOCAL_TTL: Duration = Duration::from_secs(9);
@@ -34,26 +33,13 @@ static LOCAL_SOURCES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::de
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct LeasedConfig {
-    namespace: String,
-    lease_name: String,
+pub(super) struct ProgressStoreConfig {
     plaintext_coordination_dsn_env: String,
 }
 
-impl LeasedConfig {
+impl ProgressStoreConfig {
     pub(super) fn validate(&self) -> Result<(), super::adapter::Error> {
-        fn label(value: &str) -> bool {
-            !value.is_empty()
-                && value.len() <= 63
-                && !value.starts_with('-')
-                && !value.ends_with('-')
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        }
-        if !label(&self.namespace)
-            || !label(&self.lease_name)
-            || self.plaintext_coordination_dsn_env.is_empty()
+        if self.plaintext_coordination_dsn_env.is_empty()
             || !self
                 .plaintext_coordination_dsn_env
                 .bytes()
@@ -70,16 +56,14 @@ pub(super) enum Error {
     #[error("invalid or missing plaintext PostgreSQL coordination DSN (requires sslmode=disable)")]
     Dsn,
     #[error(
-        "planned mode requires the source and coordination roles to use the same PostgreSQL endpoint and database"
+        "planned mode requires the source and plan store to use the same PostgreSQL endpoint and database"
     )]
     PlannedEndpoint,
     #[error("another receiver in this process already registered the leased source")]
     Duplicate,
     #[error("leased source registration unavailable")]
     Registry,
-    #[error("Kubernetes Lease request failed")]
-    Election,
-    #[error("Kubernetes Lease no longer belongs to this receiver")]
+    #[error("lease provider no longer confirms this candidate")]
     CandidateLost,
     #[error("PostgreSQL coordination request failed")]
     Database,
@@ -96,18 +80,20 @@ pub(super) enum Error {
 }
 
 pub(super) struct Leased {
-    config: LeasedConfig,
     pub(super) database: tokio_postgres::Config,
     pub(super) source_id: String,
     pub(super) fingerprint: String,
     pub(super) holder: String,
-    api: OnceCell<Api<Lease>>,
+    pub(super) registration: Arc<dyn LeaseRegistration>,
+    candidate: RefCell<Option<Arc<dyn LeaseGuard>>>,
+    handoff: Cell<Option<Instant>>,
     local_keys: [String; 2],
 }
 
 impl Leased {
     pub(super) fn new(
-        config: &LeasedConfig,
+        config: &ProgressStoreConfig,
+        registration: Arc<dyn LeaseRegistration>,
         source_id: String,
         fingerprint: String,
         logical: &LogicalSourceId,
@@ -132,77 +118,15 @@ impl Leased {
         }
         registry.extend(local_keys.iter().cloned());
         Ok(Self {
-            config: config.clone(),
             database,
             source_id,
             fingerprint,
             holder: uuid::Uuid::new_v4().to_string(),
-            api: OnceCell::new(),
+            registration,
+            candidate: RefCell::new(None),
+            handoff: Cell::new(None),
             local_keys,
         })
-    }
-
-    async fn api(&self) -> Result<&Api<Lease>, Error> {
-        self.api
-            .get_or_try_init(|| async {
-                let config = kube::Config::incluster().map_err(|_| Error::Election)?;
-                let kube = Client::try_from(config).map_err(|_| Error::Election)?;
-                Ok(Api::namespaced(kube, &self.config.namespace))
-            })
-            .await
-    }
-
-    pub(super) async fn candidate(
-        &self,
-        observed: Option<&mut Option<(String, Instant)>>,
-    ) -> Result<bool, Error> {
-        tokio::time::timeout(REQUEST, async {
-            let api = self.api().await?;
-            let mut lease = api
-                .get(&self.config.lease_name)
-                .await
-                .map_err(|_| Error::Election)?;
-            let spec = lease.spec.get_or_insert_default();
-            let holder = spec.holder_identity.as_deref().unwrap_or_default();
-            if holder != self.holder {
-                let Some(observed) = observed else {
-                    return Err(Error::CandidateLost);
-                };
-                if !holder.is_empty() {
-                    let version = lease
-                        .metadata
-                        .resource_version
-                        .as_ref()
-                        .ok_or(Error::Election)?;
-                    match observed {
-                        Some((previous, since)) if previous == version => {
-                            if since.elapsed() < ELECTION_TTL {
-                                return Ok(false);
-                            }
-                        }
-                        _ => {
-                            *observed = Some((version.clone(), Instant::now()));
-                            return Ok(false);
-                        }
-                    }
-                }
-            }
-            spec.holder_identity = Some(self.holder.clone());
-            spec.lease_duration_seconds = Some(ELECTION_TTL.as_secs() as i32);
-            spec.renew_time = Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(
-                k8s_openapi::jiff::Timestamp::now(),
-            ));
-            match api
-                .replace(&self.config.lease_name, &PostParams::default(), &lease)
-                .await
-            {
-                Ok(_) => Ok(true),
-                Err(kube::Error::Api(status)) if status.code == 409 => Ok(false),
-                Err(_) => Err(Error::Election),
-            }
-        })
-        .await
-        .map_err(|_| Error::Election)?
     }
 
     pub(super) async fn sql(
@@ -271,29 +195,59 @@ impl Drop for Leased {
 #[async_trait(?Send)]
 impl SourceAuthority for Leased {
     async fn acquire(&self) -> Result<Ownership, AuthorityError> {
-        let mut observed = None;
+        self.handoff.set(None);
+        let interval = self.registration.retry_interval();
         loop {
-            let attempt = async {
-                if self.candidate(Some(&mut observed)).await? {
-                    self.acquire_once().await
-                } else {
-                    Ok(None)
+            let candidate = match self.registration.try_acquire().await {
+                Ok(candidate) => candidate,
+                Err(error) if error.source.is::<LeaseUnavailable>() => {
+                    otel_warn!("postgresql.lease_acquire_failed", error = %error);
+                    None
                 }
+                Err(error) => return Err(error.into()),
             };
-            match attempt.await {
-                Ok(Some(ownership)) => return Ok(ownership),
-                Ok(None) => {}
-                Err(error @ (Error::Fingerprint | Error::Checkpoint)) => return Err(error.into()),
-                Err(error) => otel_warn!("postgresql.lease_acquire_failed", error = %error),
+            if let Some(candidate) = candidate {
+                match self.acquire_once().await {
+                    Ok(Some(mut ownership)) => {
+                        let deadline = candidate
+                            .state()
+                            .effective_deadline()
+                            .ok_or(Error::CandidateLost)?;
+                        ownership.cutoff = deadline.min(ownership.cutoff);
+                        *self.candidate.borrow_mut() = Some(Arc::from(candidate));
+                        return Ok(ownership);
+                    }
+                    Ok(None) => {}
+                    Err(error @ (Error::Fingerprint | Error::Checkpoint)) => {
+                        _ = candidate.release().await;
+                        return Err(error.into());
+                    }
+                    Err(error) => otel_warn!("postgresql.lease_acquire_failed", error = %error),
+                }
+                if let Err(error) = candidate.release().await {
+                    otel_warn!("postgresql.lease_acquire_failed", error = %error);
+                }
             }
-            tokio::time::sleep(RETRY).await;
+            let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0]);
+            tokio::time::sleep(interval / 2 + interval / 510 * jitter as u32).await;
         }
     }
 
     async fn renew(&self, generation: NonZeroU64) -> Result<Instant, AuthorityError> {
-        if !self.candidate(None).await? {
-            return Err(Error::CandidateLost.into());
-        }
+        let candidate = self
+            .candidate
+            .borrow()
+            .clone()
+            .ok_or(Error::CandidateLost)?;
+        let state = candidate.renew().await?;
+        let (valid_until, handoff) = match state {
+            LeaseState::Active { valid_until } => (valid_until, None),
+            LeaseState::Relinquishing {
+                valid_until,
+                handoff_deadline,
+            } => (valid_until, Some(handoff_deadline)),
+            LeaseState::Lost => return Err(Error::CandidateLost.into()),
+        };
         let cutoff = Instant::now() + LOCAL_TTL;
         let generation = i64::try_from(generation.get()).map_err(|_| Error::Fence)?;
         let row = self
@@ -306,7 +260,19 @@ impl SourceAuthority for Leased {
         if !row.try_get::<_, bool>(0).map_err(|_| Error::Fence)? {
             return Err(Error::Fence.into());
         }
-        Ok(cutoff)
+        self.handoff.set(handoff);
+        Ok(cutoff.min(valid_until))
+    }
+
+    fn handoff_deadline(&self) -> Option<Instant> {
+        self.handoff.get()
+    }
+
+    fn renew_interval(&self) -> Option<Duration> {
+        self.candidate
+            .borrow()
+            .as_ref()
+            .map(|guard| guard.renew_interval())
     }
 
     async fn commit(
@@ -343,12 +309,17 @@ impl SourceAuthority for Leased {
 
     async fn release(&self, generation: NonZeroU64) -> Result<(), AuthorityError> {
         let generation = i64::try_from(generation.get()).map_err(|_| Error::Fence)?;
-        _ = self
+        let candidate = self.candidate.take();
+        let released = self
             .sql(
                 "SELECT * FROM otel_lease.release($1,$2,$3)",
                 &[&self.source_id, &self.holder, &generation],
             )
-            .await?;
+            .await;
+        if let Some(candidate) = candidate {
+            candidate.release().await?;
+        }
+        _ = released?;
         Ok(())
     }
 }
