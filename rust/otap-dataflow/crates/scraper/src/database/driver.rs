@@ -71,6 +71,12 @@ pub trait DriverAdapter {
     /// Returns the adapter's stable database system identity.
     fn system(&self) -> DatabaseSystem;
 
+    /// Reopens admission for an adapter after shutdown has confirmed all work stopped.
+    /// Returns false if this adapter cannot be reused for another ownership epoch.
+    fn resume_after_shutdown(&mut self) -> bool {
+        false
+    }
+
     /// Resets cancellation state before one native operation starts.
     ///
     /// This must also work while disconnected so reconnect can be cancelled.

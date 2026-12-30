@@ -31,6 +31,9 @@ pub mod gcp_auth;
 #[cfg(feature = "k8s-service-account-token-auth")]
 pub mod k8s_service_account_token_auth;
 
+#[cfg(feature = "kubernetes-lease")]
+pub mod kubernetes_lease;
+
 #[cfg(feature = "oauth2-client-auth")]
 pub mod oauth2_client_auth;
 

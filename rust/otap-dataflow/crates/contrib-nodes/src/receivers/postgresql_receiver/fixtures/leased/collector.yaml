@@ -12,6 +12,25 @@ groups:
     pipelines:
       main:
         extensions:
+          receiver-leases:
+            type: urn:otel:extension:kubernetes_lease
+            config:
+              namespace: otel-leased-poc
+              name_prefix: otap-receiver
+              lease_duration: 12s
+              renew_interval: 2s
+              retry_interval: 1s
+              api_timeout: 1s
+              balancing:
+                enabled: true
+                pool_id: receiver-leases
+                headroom_percent: 10
+                minimum_headroom: 1
+                heartbeat_interval: 2s
+                membership_timeout: 8s
+                stability_window: 8s
+                release_interval: 4s
+                handoff_timeout: 8s
           reader:
             type: urn:otel:extension:flat_file_user_pass_auth
             config:
@@ -23,11 +42,10 @@ groups:
             type: urn:otel:receiver:postgresql
             capabilities:
               basic_auth_provider: reader
+              lease_provider: receiver-leases
             config:
               source_id: leased-demo
-              leased:
-                namespace: otel-leased-poc
-                lease_name: leased-demo
+              progress_store:
                 plaintext_coordination_dsn_env: PROGRESS_DSN
               connection:
                 host: pg

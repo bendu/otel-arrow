@@ -317,6 +317,10 @@ struct AuthorityLost(#[source] AuthorityError);
 #[error("distributed source ownership reached its local cutoff")]
 struct AuthorityExpired;
 
+#[derive(Debug, thiserror::Error)]
+#[error("distributed source handoff completed or timed out")]
+struct AuthorityHandoff;
+
 fn check_cutoff(cutoff: &Cell<Option<Instant>>) -> Result<(), AuthorityExpired> {
     if cutoff
         .get()
@@ -331,13 +335,22 @@ async fn maintain_authority(
     authority: &dyn SourceAuthority,
     generation: NonZeroU64,
     cutoff: &Cell<Option<Instant>>,
+    handoff: &Cell<Option<Instant>>,
+    changed: &tokio::sync::Notify,
 ) -> AuthorityLost {
-    while let Some(deadline) = cutoff.get() {
+    while let Some(valid_until) = cutoff.get() {
+        let deadline = handoff
+            .get()
+            .map_or(valid_until, |end| valid_until.min(end));
         if Instant::now() >= deadline {
             break;
         }
         // Leave most of the confirmation window for requests and scheduling stalls.
-        let delay = deadline.saturating_duration_since(Instant::now()) / 4;
+        let delay = valid_until.saturating_duration_since(Instant::now()) / 4;
+        let delay = authority
+            .renew_interval()
+            .map_or(delay, |interval| interval.min(delay));
+        let delay = delay.min(deadline.saturating_duration_since(Instant::now()));
         tokio::time::sleep(delay).await;
         if Instant::now() >= deadline {
             break;
@@ -345,12 +358,22 @@ async fn maintain_authority(
         match tokio::time::timeout_at(deadline.into(), authority.renew(generation)).await {
             Ok(Ok(next)) if Instant::now() < deadline && Instant::now() < next => {
                 cutoff.set(Some(next));
+                if handoff.get().is_none()
+                    && let Some(end) = authority.handoff_deadline()
+                {
+                    handoff.set(Some(end));
+                    changed.notify_one();
+                }
             }
             Ok(Err(error)) => return AuthorityLost(error),
             _ => break,
         }
     }
-    AuthorityLost(Box::new(AuthorityExpired))
+    if handoff.get().is_some_and(|until| Instant::now() >= until) {
+        AuthorityLost(Box::new(AuthorityHandoff))
+    } else {
+        AuthorityLost(Box::new(AuthorityExpired))
+    }
 }
 
 /// Encoded delivery and scheduling state share the candidate's lifetime.
@@ -688,12 +711,20 @@ where
             output_stalled: Cell::new(false),
         };
         let stopping = StopState::default();
-        let mut worker = None;
-        let mut epoch = None;
-        let cutoff = Cell::new(None);
-        // All normal and error exits confirm both workers stopped before releasing
-        // ownership, including spawn/read failures. Drop quarantines the lease.
-        let result = async {
+        let mut telemetry_started = false;
+        loop {
+            lease.cleanup_joined.set(false);
+            admission.cycle_interrupted.set(false);
+            admission.output_stalled.set(false);
+            let mut worker = None;
+            let mut epoch = None;
+            let cutoff = Cell::new(None);
+            let handoff = Cell::new(None);
+            let changed = tokio::sync::Notify::new();
+            let retry_epoch = Cell::new(false);
+            // All normal and error exits confirm both workers stopped before releasing
+            // ownership, including spawn/read failures. Drop quarantines the lease.
+            let result = async {
         let (generation, loaded, authority) = match source {
             Progress::Local(binding) => {
                 worker = Some(ScraperWorker::new().map_err(|error| {
@@ -742,8 +773,13 @@ where
         }
         let worker = worker.as_ref().expect("scraper worker initialized");
         let ensure_authority = || check_cutoff(&cutoff).map_err(|error| {
+            retry_epoch.set(true);
             receiver_error(&effect_handler, ReceiverErrorKind::Other, error)
         });
+        let finish_handoff = || {
+            retry_epoch.set(true);
+            receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityHandoff)
+        };
         let run = async {
         ensure_authority()?;
         // Poll timers and cycle budgets share Tokio's monotonic clock. Native
@@ -762,9 +798,12 @@ where
         if let Some(metrics) = metrics.as_mut() {
             metrics.record_lifecycle(DatabaseLifecycle::Start);
         }
-        let _telemetry_timer = effect_handler
-            .start_periodic_telemetry(Duration::from_secs(1))
-            .await?;
+        if !telemetry_started {
+            let _telemetry_timer = effect_handler
+                .start_periodic_telemetry(Duration::from_secs(1))
+                .await?;
+            telemetry_started = true;
+        }
         otel_info!(
             "database_receiver.start",
             source_id = source_id.as_str(),
@@ -824,10 +863,14 @@ where
             let pressure_paused = pause_for_pressure(
                 &admission, &mut state, &mut encoder, query.interval(), tokio::time::Instant::now().into_std(),
             );
-            let can_poll = state.can_fetch_or_replay(pressure_paused);
+            if handoff.get().is_some() && state.pending_id().is_none() {
+                return Err(finish_handoff());
+            }
+            let can_poll = handoff.get().is_none() && state.can_fetch_or_replay(pressure_paused);
             tokio::select! {
                 biased;
 
+                () = changed.notified(), if authority.is_some() => { continue; }
                 control = async {
                     match deferred_feedback.take() {
                         Some(control) => Ok(control),
@@ -865,6 +908,8 @@ where
                                     metrics.record_checkpoint(if write.is_ok() { Outcome::Success } else { Outcome::Failure });
                                 }
                                 CommitOutcome::Committed(write.map_err(|error| {
+                                    retry_epoch.set(true);
+                                    otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
                                     receiver_error(&effect_handler, ReceiverErrorKind::Other, AuthorityLost(error))
                                 })?)
                             }
@@ -1037,6 +1082,9 @@ where
                                 return Ok(stopped_state(stop, &mut metrics));
                             }
                             ensure_authority()?;
+                            if handoff.get().is_some() {
+                                return Err(finish_handoff());
+                            }
                             let collection = metrics.as_mut().map(DatabaseReceiverMetrics::begin_collection);
                             let on_failure = || {
                                 if let Some(collection) = &collection {
@@ -1185,6 +1233,9 @@ where
                     }
 
                     ensure_authority()?;
+                    if handoff.get().is_some() {
+                        return Err(finish_handoff());
+                    }
                     let retained = &state.retained.as_ref().expect("encoded page retained").encoded;
                     // The pristine context never receives a subscription. Cloning
                     // pdata shares its immutable Bytes allocation, not row/encoding work.
@@ -1240,7 +1291,8 @@ where
         match authority {
             Some((authority, generation)) => tokio::select! {
                 biased;
-                error = maintain_authority(authority, generation, &cutoff) => {
+                error = maintain_authority(authority, generation, &cutoff, &handoff, &changed) => {
+                    retry_epoch.set(true);
                     otel_warn!("database_receiver.authority_lost", source_id = source_id.as_str(), error = %error);
                     Err(receiver_error(&effect_handler, ReceiverErrorKind::Other, error))
                 }
@@ -1249,96 +1301,113 @@ where
             None => run.await,
         }
         }.await;
-        if let Some(metrics) = metrics.as_mut() {
-            metrics.collection_failed();
-        }
-        let cleanup_deadline = worker_stop_deadline(stopping.request.get().map_or_else(
-            || Instant::now() + WORKER_STOP_TIMEOUT,
-            StopRequest::deadline,
-        ));
-        let cleanup_result = async {
-            // Both cleanup paths get the same budget and are polled even when it
-            // has expired. Never block this core on a std::thread::JoinHandle.
-            let (adapter_stopped, scraper_stopped) = tokio::join!(
-                tokio::time::timeout_at(cleanup_deadline.into(), adapter.shutdown()),
-                async {
-                    match worker {
-                        Some(worker) => worker.stop(cleanup_deadline).await,
-                        None => Ok(()),
+            if let Some(metrics) = metrics.as_mut() {
+                metrics.collection_failed();
+            }
+            let cleanup_deadline = worker_stop_deadline(stopping.request.get().map_or_else(
+                || Instant::now() + WORKER_STOP_TIMEOUT,
+                StopRequest::deadline,
+            ));
+            let cleanup_result = async {
+                // Both cleanup paths get the same budget and are polled even when it
+                // has expired. Never block this core on a std::thread::JoinHandle.
+                let (adapter_stopped, scraper_stopped) = tokio::join!(
+                    tokio::time::timeout_at(cleanup_deadline.into(), adapter.shutdown()),
+                    async {
+                        match worker {
+                            Some(worker) => worker.stop(cleanup_deadline).await,
+                            None => Ok(()),
+                        }
+                    }
+                );
+                if matches!(&adapter_stopped, Ok(Ok(()))) && scraper_stopped.is_ok() {
+                    // Confirmed cleanup supersedes provisional abandonment from an earlier wait.
+                    lease.abandoned.set(false);
+                    lease.cleanup_joined.set(true);
+                } else {
+                    lease.abandoned.set(true);
+                }
+                if let Ok(Err(error)) = adapter_stopped {
+                    return Err(receiver_error(
+                        &effect_handler,
+                        A::classify_error(&error),
+                        AdapterCleanupError(error),
+                    ));
+                }
+                if let Err(error) = scraper_stopped {
+                    return Err(receiver_error(
+                        &effect_handler,
+                        ReceiverErrorKind::Shutdown,
+                        error,
+                    ));
+                }
+                if lease.abandoned.get() {
+                    return Err(receiver_error(
+                        &effect_handler,
+                        ReceiverErrorKind::Shutdown,
+                        WorkerStopDeadline,
+                    ));
+                }
+                if let (Progress::Distributed(_, authority), Some(generation)) = (source, epoch) {
+                    match tokio::time::timeout_at(
+                        cleanup_deadline.into(),
+                        authority.release(generation),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            otel_warn!("database_receiver.release_failed", error = %error)
+                        }
+                        Err(error) => {
+                            otel_warn!("database_receiver.release_timed_out", error = %error)
+                        }
                     }
                 }
-            );
-            if matches!(&adapter_stopped, Ok(Ok(()))) && scraper_stopped.is_ok() {
-                // Confirmed cleanup supersedes provisional abandonment from an earlier wait.
-                lease.abandoned.set(false);
-                lease.cleanup_joined.set(true);
-            } else {
-                lease.abandoned.set(true);
-            }
-            if let Ok(Err(error)) = adapter_stopped {
-                return Err(receiver_error(
-                    &effect_handler,
-                    A::classify_error(&error),
-                    AdapterCleanupError(error),
-                ));
-            }
-            if let Err(error) = scraper_stopped {
-                return Err(receiver_error(
-                    &effect_handler,
-                    ReceiverErrorKind::Shutdown,
-                    error,
-                ));
-            }
-            if lease.abandoned.get() {
-                return Err(receiver_error(
-                    &effect_handler,
-                    ReceiverErrorKind::Shutdown,
-                    WorkerStopDeadline,
-                ));
-            }
-            if let (Progress::Distributed(_, authority), Some(generation)) = (source, epoch) {
-                match tokio::time::timeout_at(
-                    cleanup_deadline.into(),
-                    authority.release(generation),
-                )
-                .await
+                // Notification can itself wait on the runtime control channel. Complete
+                // cleanup first so a blocked notification cannot consume its reservation.
+                if result.is_ok()
+                    && let Some(StopRequest::Drain(deadline)) = stopping.request.get()
                 {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        otel_warn!("database_receiver.release_failed", error = %error)
-                    }
-                    Err(error) => otel_warn!("database_receiver.release_timed_out", error = %error),
-                }
-            }
-            // Notification can itself wait on the runtime control channel. Complete
-            // cleanup first so a blocked notification cannot consume its reservation.
-            if result.is_ok()
-                && let Some(StopRequest::Drain(deadline)) = stopping.request.get()
-            {
-                tokio::time::timeout_at(deadline.into(), effect_handler.notify_receiver_drained())
+                    tokio::time::timeout_at(
+                        deadline.into(),
+                        effect_handler.notify_receiver_drained(),
+                    )
                     .await
                     .map_err(|error| {
                         receiver_error(&effect_handler, ReceiverErrorKind::Shutdown, error)
                     })??;
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        .await;
-        let (terminal, result) = receiver_terminal_state(result, &stopping, &mut metrics, || {
-            effect_handler.terminal_metrics_deadline()
-        });
-        let result = cleanup_result.and(result);
-        if let Err(error) = result {
-            if let Err(report_error) = effect_handler.report_terminal_metrics(terminal).await {
-                otel_warn!(
-                    "database_receiver.terminal_metrics_failed",
-                    source_id = source_id.as_str(),
-                    error = %report_error
-                );
+            .await;
+            if cleanup_result.is_ok()
+                && retry_epoch.get()
+                && stopping.request.get().is_none()
+                && adapter.resume_after_shutdown()
+            {
+                if let Some(metrics) = metrics.as_mut() {
+                    metrics.operational.retained_bytes.set(0);
+                }
+                continue;
             }
-            return Err(error);
+            let (terminal, result) =
+                receiver_terminal_state(result, &stopping, &mut metrics, || {
+                    effect_handler.terminal_metrics_deadline()
+                });
+            let result = cleanup_result.and(result);
+            if let Err(error) = result {
+                if let Err(report_error) = effect_handler.report_terminal_metrics(terminal).await {
+                    otel_warn!(
+                        "database_receiver.terminal_metrics_failed",
+                        source_id = source_id.as_str(),
+                        error = %report_error
+                    );
+                }
+                return Err(error);
+            }
+            return Ok(terminal);
         }
-        Ok(terminal)
     }
 }
 

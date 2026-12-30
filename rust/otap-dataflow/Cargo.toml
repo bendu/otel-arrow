@@ -387,6 +387,7 @@ postgresql = [
     "flat-file-user-pass-auth",
 ]
 postgresql-leased = ["postgresql", "otel-arrow-dfe-contrib-nodes/postgresql-leased"]
+kubernetes-lease = ["otel-arrow-dfe-contrib-extensions/kubernetes-lease"]
 etw = ["otel-arrow-dfe-contrib-nodes/etw"]
 oracle = [
     "otel-arrow-dfe-contrib-nodes/oracle",

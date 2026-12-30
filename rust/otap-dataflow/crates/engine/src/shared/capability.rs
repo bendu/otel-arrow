@@ -48,6 +48,11 @@ pub mod metadata {
     }
 }
 
+/// Shared (`Send + Sync`) variant of the distributed lease capability.
+pub mod lease_provider {
+    pub use crate::capability::lease_provider::shared::LeaseProvider;
+}
+
 /// Shared (Send + Sync) trait variant of the vendor-bundle capability.
 pub mod vendor_bundle {
     pub use crate::capability::vendor_bundle::shared::VendorBundle;

@@ -23,7 +23,7 @@ pub(crate) struct PostgreSqlReceiverConfig {
     pub watermark: Watermark,
     pub checkpoint: Checkpoint,
     #[cfg(feature = "postgresql-leased")]
-    pub leased: Option<super::leased::LeasedConfig>,
+    pub progress_store: Option<super::leased::ProgressStoreConfig>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -229,8 +229,8 @@ impl PostgreSqlReceiverConfig {
     pub fn validate(mut self) -> ValidationResult<Validated> {
         validate_name(&self.source_id, 128)?;
         #[cfg(feature = "postgresql-leased")]
-        if let Some(leased) = &self.leased {
-            leased.validate()?;
+        if let Some(progress_store) = &self.progress_store {
+            progress_store.validate()?;
             if !matches!(self.watermark, Watermark::Composite { .. }) {
                 return Err(Error::Config.into());
             }

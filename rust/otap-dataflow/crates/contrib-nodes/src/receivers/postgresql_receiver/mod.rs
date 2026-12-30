@@ -111,11 +111,54 @@ fn create(
     let validated = config::PostgreSqlReceiverConfig::parse(&node_config.config)
         .and_then(config::PostgreSqlReceiverConfig::validate)
         .map_err(config_error)?;
+    #[cfg(not(feature = "postgresql-leased"))]
+    if capabilities
+        .optional_local::<otel_arrow_dfe_engine::capability::lease_provider::LeaseProvider>()
+        .map_err(|error| ConfigError::InvalidUserConfig {
+            error: error.to_string(),
+        })?
+        .is_some()
+    {
+        return Err(ConfigError::InvalidUserConfig {
+            error: "PostgreSQL lease_provider requires the postgresql-leased build feature".into(),
+        });
+    }
     #[cfg(feature = "postgresql-leased")]
-    if let Some(config) = &validated.config.leased {
+    if let Some((config, provider)) = {
+        use otel_arrow_dfe_engine::capability::lease_provider::LeaseProvider;
+        let provider = capabilities
+            .optional_local::<LeaseProvider>()
+            .map_err(|error| ConfigError::InvalidUserConfig {
+                error: error.to_string(),
+            })?;
+        match (&validated.config.progress_store, provider) {
+            (None, None) => None,
+            (Some(config), Some(provider)) => Some((config, provider)),
+            _ => return Err(ConfigError::InvalidUserConfig {
+                error: "PostgreSQL distributed collection requires both progress_store and lease_provider".into(),
+            }),
+        }
+    } {
+        use otel_arrow_dfe_engine::capability::lease_provider::LeaseKey;
         let source_id = validated.config.source_id.clone();
+        let key = LeaseKey::new(
+            pipeline.pipeline_group_id().as_ref(),
+            pipeline.pipeline_id().as_ref(),
+            node.name.as_ref(),
+            &source_id,
+        )
+        .ok_or_else(|| ConfigError::InvalidUserConfig {
+            error: "invalid canonical PostgreSQL lease key".into(),
+        })?;
+        let registration =
+            provider
+                .register(key, true)
+                .map_err(|error| ConfigError::InvalidUserConfig {
+                    error: error.to_string(),
+                })?;
         let authority = leased::Leased::new(
             config,
+            registration,
             source_id.clone(),
             validated.fingerprint.clone(),
             &validated.logical_source_id,

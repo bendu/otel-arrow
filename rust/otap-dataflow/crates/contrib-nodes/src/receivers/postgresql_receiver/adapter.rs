@@ -208,6 +208,22 @@ impl DriverAdapter for PostgreSqlAdapter {
         DatabaseSystem::PostgreSQL
     }
 
+    fn resume_after_shutdown(&mut self) -> bool {
+        if !matches!(self.shutdown_result, Some(Ok(()))) {
+            return false;
+        }
+        self.stopped = false;
+        self.shutdown_result = None;
+        self.schema = None;
+        self.principal = None;
+        _ = self.cancel.borrow_mut().take();
+        self.operation = Rc::new(Operation::default());
+        self.fetch_size = FetchSize::default();
+        self.timestamp_cache = value::CursorTimestampCache::default();
+        self.reconnect_not_before = None;
+        true
+    }
+
     fn begin_operation(&mut self) -> Result<Cancellation> {
         if self.stopped
             || self.poisoned

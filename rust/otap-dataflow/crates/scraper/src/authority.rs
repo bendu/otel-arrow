@@ -29,6 +29,16 @@ pub trait SourceAuthority {
     /// Renews the exact unexpired generation and returns a new conservative cutoff.
     async fn renew(&self, generation: NonZeroU64) -> Result<Instant, AuthorityError>;
 
+    /// Optional deadline for a cooperative handoff, observed after renewal.
+    fn handoff_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Optional tighter renewal interval imposed by the candidate backend.
+    fn renew_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Atomically checks the generation, expiry and revision before writing progress.
     async fn commit(
         &self,

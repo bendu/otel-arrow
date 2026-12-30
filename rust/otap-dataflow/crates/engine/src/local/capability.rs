@@ -48,6 +48,11 @@ pub mod metadata {
     }
 }
 
+/// Local (`!Send`) variant of the distributed lease capability.
+pub mod lease_provider {
+    pub use crate::capability::lease_provider::local::LeaseProvider;
+}
+
 /// Local (!Send) trait variant of the vendor-bundle capability.
 pub mod vendor_bundle {
     pub use crate::capability::vendor_bundle::local::VendorBundle;
