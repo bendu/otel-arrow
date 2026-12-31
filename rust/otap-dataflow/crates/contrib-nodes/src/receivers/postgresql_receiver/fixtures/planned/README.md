@@ -75,7 +75,9 @@ Use Docker, kind, kubectl, Bash, GNU `date`, and OpenSSL. From
 `rust/otap-dataflow` on the planned branch:
 
 ```sh
-kind create cluster --name otel-leased-poc
+demo_dir=$(mktemp -d)
+export KUBECONFIG="$demo_dir/kubeconfig"
+kind create cluster --name otel-leased-poc --image kindest/node:v1.33.1
 docker build --build-context otel-arrow=../../ \
   --build-arg FEATURES=postgresql-leased,kubernetes-lease --build-arg RUSTFLAGS="" \
   -t planned-postgresql:planned .
@@ -91,6 +93,9 @@ namespace. `down` removes only the demo namespace; deleting the kind cluster
 is a separate step. The fixture and sink are ephemeral and not production
 storage.
 
+For Podman, follow the [leased demo's Podman steps](../leased/README.md#podman-alternative)
+from the planned branch, using the `planned-postgresql:planned` image tag.
+
 ## Exercise failover and the ACK barrier
 
 Use the explicit `--context kind-otel-leased-poc -n otel-leased-poc` on all
@@ -100,8 +105,9 @@ deadline instead of relying on fixed sleeps.
 1. With the sink holding ACKs, inspect `state`: both tasks should have
    different holders and global `revision = 0`. Match each collector's
    `database_receiver.start` `ownership_generation` to the task generation.
-2. Use `bash demo.sh nack`, then `bash demo.sh once`. Check that a retry
-   replays a held request and only an ACK advances its task revision. Global
+2. Use `bash demo.sh nack`, then `bash demo.sh once "$pod"` for one of the
+   collector pods holding a task. Check that a retry replays a held request
+   and only the targeted pod's task revision advances. Global
    progress must remain unchanged while any task is unfinished. The
    PostgreSQL protocol test below exercises the stricter case of one
    completed task and one stalled task.
@@ -128,7 +134,7 @@ and commits test data, so discard that PostgreSQL instance afterwards.
 ## Compare with the leased single stream
 
 Build the same way from layer 1 commit
-`963c8e0e765d3a846f5bd0ef73f57bf427de2f73`, but tag and load
+`55896ee1c0b556e93f419436f5714626423fa5a4`, but tag and load
 `planned-postgresql:leased`. From this branch's demo directory, run:
 
 ```sh

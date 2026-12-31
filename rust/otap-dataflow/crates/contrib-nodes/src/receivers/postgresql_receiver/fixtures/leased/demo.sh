@@ -36,13 +36,21 @@ case "${1:-}" in
         k exec -i deploy/pg -- psql -X -U postgres -d progress < fence_test.sql
         ;;
     ack|once|nack|hold)
-        k exec deploy/sink -- sh -c 'printf "%s\n" "$1" > /tmp/next-mode && mv /tmp/next-mode /tmp/mode' -- "$1"
+        mode=$1
+        if [[ "$mode" == once && $# -eq 2 ]]; then
+            ip=$(k get pod "$2" -o jsonpath='{.status.podIP}')
+            [[ -n "$ip" ]]
+            mode="once:$ip"
+        elif [[ $# -ne 1 ]]; then
+            exit 2
+        fi
+        k exec deploy/sink -- sh -c 'printf "%s\n" "$1" > /tmp/next-mode && mv /tmp/next-mode /tmp/mode' -- "$mode"
         ;;
     down)
         k delete namespace "$ns" --wait=true
         ;;
     *)
-        echo "usage: $0 {up|state|lock-test|ack|once|nack|hold|down}" >&2
+        echo "usage: $0 {up|state|lock-test|ack|once [pod]|nack|hold|down}" >&2
         exit 2
         ;;
 esac

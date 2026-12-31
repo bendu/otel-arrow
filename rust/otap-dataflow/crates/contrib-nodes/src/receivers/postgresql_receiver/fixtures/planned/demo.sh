@@ -9,7 +9,16 @@ ns=otel-leased-poc
 k() { kubectl --context "$LEASED_DEMO_CONTEXT" -n "$ns" "$@"; }
 pg() { k exec deploy/pg -- psql -X -U postgres -d fixture -v ON_ERROR_STOP=1 "$@"; }
 sink() {
-    k exec deploy/sink -- sh -c 'printf "%s\n" "$1" > /tmp/next-mode && mv /tmp/next-mode /tmp/mode' -- "$1"
+    local mode=$1 ip
+    if [[ "$mode" == once && $# -eq 2 ]]; then
+        ip=$(k get pod "$2" -o jsonpath='{.status.podIP}')
+        [[ -n "$ip" ]] || { echo 'Target pod has no IP' >&2; return 1; }
+        mode="once:$ip"
+    elif [[ $# -ne 1 ]]; then
+        echo 'Only once accepts a pod argument' >&2
+        return 2
+    fi
+    k exec deploy/sink -- sh -c 'printf "%s\n" "$1" > /tmp/next-mode && mv /tmp/next-mode /tmp/mode' -- "$mode"
 }
 stats() {
     pg -c 'SELECT clock_timestamp(), xact_commit, xact_rollback, tup_returned, tup_fetched,
@@ -130,13 +139,13 @@ case "${1:-}" in
         stats
         ;;
     ack|once|nack|hold)
-        sink "$1"
+        sink "$@"
         ;;
     down)
         k delete namespace "$ns" --wait=true
         ;;
     *)
-        echo "usage: $0 {up [planned|leased] [rows]|state|bench|ack|once|nack|hold|down}" >&2
+        echo "usage: $0 {up [planned|leased] [rows]|state|bench|ack|once [pod]|nack|hold|down}" >&2
         exit 2
         ;;
 esac

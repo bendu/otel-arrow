@@ -11,7 +11,9 @@ the four functions but cannot update tables directly.
 From `rust/otap-dataflow`, using Docker, kind, kubectl, and OpenSSL:
 
 ```sh
-kind create cluster --name otel-leased-poc
+demo_dir=$(mktemp -d)
+export KUBECONFIG="$demo_dir/kubeconfig"
+kind create cluster --name otel-leased-poc --image kindest/node:v1.33.1
 docker build --build-context otel-arrow=../../ \
   --build-arg FEATURES=postgresql-leased,kubernetes-lease --build-arg RUSTFLAGS="" \
   -t leased-postgresql:poc .
@@ -26,6 +28,32 @@ Use only an isolated cluster. Both PostgreSQL connections are plaintext in
 this demo, all credentials are disposable, PostgreSQL uses ephemeral storage,
 and the sink logs request digests rather than durably storing telemetry.
 The administrative endpoints and signal sidecars are for local fault testing.
+
+### Podman alternative
+
+With the [kind Podman provider](https://kind.sigs.k8s.io/docs/user/rootless/),
+set `KIND_EXPERIMENTAL_PROVIDER=podman` before cluster creation and use
+the same Podman endpoint for image commands and kind. Keep `KUBECONFIG`
+pointed at the temporary file above. From `rust/otap-dataflow` on a Linux
+build host (or in a Linux build container), compile only the demo features:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --no-default-features \
+  --features core-nodes,postgresql-leased,kubernetes-lease,crypto-ring \
+  --bin df_engine
+mkdir "$demo_dir/runtime"
+cp target/debug/df_engine "$demo_dir/runtime/df_engine"
+runtime=crates/contrib-nodes/src/receivers/postgresql_receiver/fixtures/leased/Containerfile.runtime
+podman build -f "$runtime" -t docker.io/library/leased-postgresql:poc \
+  "$demo_dir/runtime"
+podman save --format docker-archive -o "$demo_dir/image.tar" leased-postgresql:poc
+kind load image-archive --name otel-leased-poc "$demo_dir/image.tar"
+```
+
+Run `demo.sh up` only after importing the image. The Collector uses `Never`
+as its pull policy. The runtime image needs CA roots even though the demo
+uses plaintext OTLP and PostgreSQL: the HTTP exporter initializes a TLS
+client, and the Kubernetes API is HTTPS.
 
 ## Fault checks
 
@@ -44,8 +72,10 @@ deadline, instead of assuming fixed sleeps imply a transition.
 3. **Pod loss:** Identify the active pod from `database_receiver.start`
    and the current durable generation. Delete that pod while a request is
    held. Wait for a greater generation. The successor's start revision must
-   equal the durable revision observed after the delete; on `once`, its
-   revisions must advance from there, rather than reset to zero.
+   equal the durable revision observed after the delete. Use
+   `bash demo.sh once "$successor"` so a request still held for the deleted
+   pod cannot consume the ACK. The successor's revision must advance from
+   the previous value rather than reset to zero.
 4. **Paused worker:** With another request held, stop only the active
    collector's process from that pod's test sidecar:
 
@@ -63,10 +93,12 @@ deadline, instead of assuming fixed sleeps imply a transition.
    );
    ```
 
-   This must return zero rows. Set the sink to `once` and immediately resume
-   the stopped process with the same command as above and `-CONT` instead
-   of `-STOP`. The old process must not commit; it returns to standby if it
-   can confirm source cleanup, otherwise it exits for containment.
+   This must return zero rows. Use `bash demo.sh once "$active"` to ACK
+   only the stopped pod's held request, then resume it with the same
+   command as above and `-CONT` instead of `-STOP`. Without the pod argument,
+   the successor could consume the one-shot ACK first. The old process must
+   not commit; it returns to standby if it can confirm source cleanup,
+   otherwise it exits for containment.
    Compare the new generation and revision with the successor's log and the
    durable row. Run `bash demo.sh lock-test` for the separate two-session
    SQL test proving that a takeover waits behind an in-flight ACK write.
@@ -93,6 +125,7 @@ deadline, instead of assuming fixed sleeps imply a transition.
 
 Reset the fixture with `bash demo.sh down` then `bash demo.sh up`. When done,
 run `bash demo.sh down` and `kind delete cluster --name otel-leased-poc`.
+Remove the temporary kubeconfig and its directory when no longer needed.
 
 ## Boundaries and next layer
 
