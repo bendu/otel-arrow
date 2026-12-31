@@ -1,0 +1,7 @@
+# Copyright The OpenTelemetry Authors
+# SPDX-License-Identifier: Apache-2.0
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
+COPY --chmod=0755 df_engine /usr/local/bin/df_engine
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/df_engine"]
